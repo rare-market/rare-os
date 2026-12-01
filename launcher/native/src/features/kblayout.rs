@@ -7,7 +7,10 @@
 //! - letters: Shift gives capitals (in plain text fields it also turns the number row into
 //!   ! ? # $ % & * ( ) /, as it always did);
 //! - ?123: the digits and the symbols people type most;
-//! - #+=: the rest (^ and `) with brackets, maths and punctuation again.
+//! - #+=: the rest (^ and `) with brackets, maths and punctuation again. Over a game or app
+//!   (`Host::Over`) its digit and punctuation rows, which ?123 has too, are a PC keyboard's other
+//!   keys instead: F1 to F12, Esc, Home, End, Page Up and Down, Delete, Up and Down
+//!   (`OVER_MORE`), and its page key reads "F1 #+=".
 //!
 //! Between ?123 and #+= every ASCII symbol has a key. Web address and email fields put . - / :
 //! (or @ . - _) on the letters and add a .com key.
@@ -52,6 +55,16 @@ pub const MORE: Grid = [
     ["_", "\\", "|", "~", "<", ">", "`", "$", "&", "@"],
     [".", ",", "?", "!", "'", "\"", "-", "/", ":", ";"],
 ];
+/// #+= over a game or app: MORE with the rows ?123 already has (digits, punctuation) as the keys
+/// games ask for that a phone keyboard has none of. typekb.rs sends each as its own key.
+pub const OVER_MORE: Grid = [
+    ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10"],
+    MORE[1],
+    MORE[2],
+    ["F11", "F12", "Esc", "Home", "End", "PgUp", "PgDn", "Del", "Up", "Down"],
+];
+/// The page key that opens #+= over a game or app.
+const OVER_MORE_KEY: &str = "F1 #+=";
 /// The letters' last keys in a web address field (row 2's last, row 3's last three).
 const URL_KEYS: [&str; 4] = [":", ".", "-", "/"];
 /// The quick key web address and email fields add.
@@ -162,6 +175,7 @@ impl Kb {
     pub fn rows(&self) -> Grid {
         match self.layer {
             Layer::Symbols => SYMBOLS,
+            Layer::More if self.host == Host::Over => OVER_MORE,
             Layer::More => MORE,
             Layer::Letters => {
                 // Plain text keeps the shifted number row; addresses keep digits and their keys.
@@ -244,6 +258,7 @@ impl Kb {
             Key::Char(c) => c,
             Key::Shift => match self.layer {
                 Layer::Letters => tr().features_more.key_shift,
+                Layer::Symbols if self.host == Host::Over => OVER_MORE_KEY,
                 Layer::Symbols => "#+=",
                 Layer::More => "123",
             },
@@ -411,6 +426,7 @@ impl Kb {
     pub fn hint(&self) -> String {
         let shift = match self.layer {
             Layer::Letters => tr().features_more.key_shift,
+            Layer::Symbols if self.host == Host::Over => OVER_MORE_KEY,
             Layer::Symbols => "#+=",
             Layer::More => "123",
         };

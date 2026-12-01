@@ -16,7 +16,8 @@
 //!   (`pad`). Rare and Quick still do what they always do; the keyboard goes first.
 //!
 //! The layout and the pad are the launcher keyboard's (features/kblayout.rs): letters, ?123 and
-//! #+= (LT, Y), A types, X deletes (held, again and again), Menu is Enter, plus View is Tab, LB and
+//! #+= (LT, Y; here its page has F1 to F12, Esc, Home, End, PgUp, PgDn, Del, Up and
+//! Down, sent as those keys: `named`), A types, X deletes (held, again and again), Menu is Enter, plus View is Tab, LB and
 //! RB move the cursor, B closes. A browser's address bar opens it with web address keys (. / :
 //! and .com, `open_for`).
 
@@ -34,6 +35,18 @@ const KEY_ENTER: u16 = 28;
 const KEY_LEFTSHIFT: u16 = 42;
 const KEY_LEFT: u16 = 105;
 const KEY_RIGHT: u16 = 106;
+
+/// The #+= page's named keys over an app (kblayout::OVER_MORE) and the key each one is.
+const NAMED: [(&str, u16); 20] = [
+    ("F1", 59), ("F2", 60), ("F3", 61), ("F4", 62), ("F5", 63), ("F6", 64), ("F7", 65), ("F8", 66), ("F9", 67), ("F10", 68),
+    ("F11", 87), ("F12", 88), ("Esc", 1), ("Home", 102), ("End", 107), ("PgUp", 104), ("PgDn", 109), ("Del", 111),
+    ("Up", 103), ("Down", 108),
+];
+
+/// The key a named key (F1, Esc, PgUp...) is, None for text.
+pub fn named(label: &str) -> Option<u16> {
+    NAMED.iter().find(|(n, _)| *n == label).map(|(_, k)| *k)
+}
 
 /// What a press does to the app (sent to the typist thread).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +79,9 @@ impl Default for Kb {
 }
 
 fn taps(text: &str) -> Vec<Tap> {
+    if let Some(k) = named(text) {
+        return vec![Tap::Key(k, false)];
+    }
     text.chars().filter_map(key_of).map(|(k, s)| Tap::Key(k, s)).collect()
 }
 
@@ -140,6 +156,11 @@ pub fn key_of(c: char) -> Option<(u16, bool)> {
 pub fn device_keys() -> Vec<u16> {
     let mut keys: Vec<u16> = (1..=57).collect();
     keys.extend([KEY_LEFT, KEY_RIGHT]);
+    for (_, k) in NAMED {
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
     keys
 }
 
@@ -312,7 +333,7 @@ pub fn tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::kblayout::{Layer, LOWER, MORE, SPECIAL_ROW, SYMBOLS, UPPER};
+    use crate::features::kblayout::{Layer, LOWER, MORE, OVER_MORE, SPECIAL_ROW, SYMBOLS, UPPER};
 
     const KEY_SPACE: u16 = 57;
 
@@ -421,9 +442,9 @@ mod tests {
     #[test]
     fn every_key_can_be_typed() {
         let keys = device_keys();
-        for rows in [&LOWER, &UPPER, &SYMBOLS, &MORE] {
+        for rows in [&LOWER, &UPPER, &SYMBOLS, &MORE, &OVER_MORE] {
             for row in rows.iter() {
-                for ch in row.iter().flat_map(|k| k.chars()) {
+                for ch in row.iter().filter(|k| named(k).is_none()).flat_map(|k| k.chars()) {
                     let (code, _) = key_of(ch).unwrap_or_else(|| panic!("no key for {ch}"));
                     assert!(keys.contains(&code), "{ch}");
                 }
@@ -443,11 +464,38 @@ mod tests {
             }
             for r in 0..4 {
                 for c in 0..10 {
-                    assert!(k.0.rows()[r][c].chars().all(|ch| key_of(ch).is_some()));
+                    let key = k.0.rows()[r][c];
+                    assert!(named(key).is_some() || key.chars().all(|ch| key_of(ch).is_some()));
                 }
             }
         }
         assert!(keys.contains(&KEY_LEFTSHIFT));
+    }
+
+    #[test]
+    fn f_keys_and_esc_are_their_own_keys() {
+        let mut k = Kb::default();
+        k.press(Pad::Lt, false);
+        k.press(Pad::Y, false);
+        assert_eq!(k.0.layer, Layer::More);
+        k.0.pos = (0, 0);
+        assert_eq!(k.press(Pad::A, false), Out::Type(vec![Tap::Key(59, false)]), "F1");
+        k.0.pos = (3, 1);
+        assert_eq!(k.press(Pad::A, false), Out::Type(vec![Tap::Key(88, false)]), "F12");
+        k.0.pos = (3, 2);
+        assert_eq!(k.press(Pad::A, false), Out::Type(vec![Tap::Key(1, false)]), "Esc");
+        let keys = device_keys();
+        assert!(NAMED.iter().all(|(_, c)| keys.contains(c)));
+        assert!(OVER_MORE.iter().flatten().all(|key| named(key).is_some() || key.chars().count() == 1));
+        // Every ASCII symbol still has a key between ?123 and #+= over an app.
+        for ch in (33u8..127).map(char::from).filter(|c| !c.is_ascii_alphanumeric()) {
+            let s = ch.to_string();
+            assert!(SYMBOLS.iter().chain(OVER_MORE.iter()).flatten().any(|k| *k == s), "{ch}");
+        }
+        // The launcher's own keyboard keeps #+= as it was.
+        let mut l = crate::features::kblayout::Kb::new(Field::Text, crate::features::kblayout::Host::Launcher);
+        l.layer = Layer::More;
+        assert_eq!(l.rows(), MORE);
     }
 
     #[test]
@@ -469,7 +517,7 @@ mod tests {
         k.press(Pad::Lt, false);
         let v = k.view();
         assert_eq!(v.rows[1][0], "@");
-        assert_eq!(&v.special[..2], &["#+=".to_string(), "abc".to_string()]);
+        assert_eq!(&v.special[..2], &["F1 #+=".to_string(), "abc".to_string()]);
         assert!(v.hint.contains("LT abc"));
         let v = Kb::new(Field::Url).view();
         assert_eq!(v.special[2], ".com");
