@@ -102,6 +102,8 @@ strings! {
     proton_failed: "Couldn't finish that.",
     /// Button: downloads a Proton flavour; name such as GE-Proton (short: button)
     proton_install: "Install {name}",
+    /// Under the Proton row: the game runs on the build Valve tested it with on Steam Deck; name such as Proton 11.0
+    proton_tested: "Valve tested this game on Steam Deck with {name}, so it runs on {name}.",
     /// Under the Proton row, for a game that has videos and doesn't run on GE-Proton
     proton_video_install: "This game has videos. If they show colour bars, install GE-Proton: it plays them.",
     proton_video_pick: "This game has videos. If they show colour bars, choose GE-Proton: it plays them.",

@@ -120,10 +120,14 @@ struct Entry {
 fn entries(st: &ProtonStatus) -> Vec<Entry> {
     let current = st.game.clone().or_else(|| st.global.clone());
     let mut v = Vec::new();
-    if let Some(t) = st.tools.iter().find(|t| t.kind == "valve") {
+    // The default: the tool Valve tested this game with on Steam Deck (Rare keeps the game on it,
+    // steamcfg::apply_tested), else Valve's stable build.
+    if let (Some(name), Some(label)) = (&st.tested, &st.tested_label) {
+        v.push(Entry { label: label.clone(), name: None, on: st.game.is_none() || st.game.as_deref() == Some(name.as_str()) });
+    } else if let Some(t) = st.tools.iter().find(|t| t.kind == "valve") {
         v.push(Entry { label: t.label.clone(), name: None, on: current.as_deref() == Some(t.name.as_str()) && st.game.is_none() });
     }
-    for t in st.tools.iter().filter(|t| t.kind == "experimental" && !t.stale) {
+    for t in st.tools.iter().filter(|t| t.kind == "experimental" && !t.stale && st.tested.as_deref() != Some(t.name.as_str())) {
         v.push(Entry { label: tr().game.proton_experimental.into(), name: Some(t.name.clone()), on: st.game.as_deref() == Some(t.name.as_str()) });
     }
     for t in st.tools.iter().filter(|t| matches!(t.kind.as_str(), "ge" | "cachyos" | "other") && !t.stale) {
@@ -305,13 +309,25 @@ pub fn proton(ui: &mut Ui, sh: &Shared, acts: &mut Acts, g: &Game) -> Option<El>
         kids.push(ui.text(text, T::new(Ty::Meta).c(tok::MUTED)));
     }
     let row = ui.bx(s().row().wrap().items_center().gap(0.5).max_w(75.0)).group(Group::new("proton", [0.0; 4])).kids(kids);
+    let mut notes = Vec::new();
+    // The game is on the tool Valve tested it with, which isn't the stable build: say why.
+    if let (true, Some(label)) = (status.game.is_none() && !off, &status.tested_label) {
+        notes.push(trf!(tr().game.proton_tested, name = label));
+    }
     // A game with video, on a Proton that can't play it: say what helps before the player sees
     // colour bars where its videos should be.
     if videos && !on_ge(&status) && !off {
         let hint = if status.installable.iter().any(|k| k == "ge") { tr().game.proton_video_install } else { tr().game.proton_video_pick };
-        return Some(ui.bx(s().col().gap(0.4)).child(row).child(ui.text(hint, T::new(Ty::Meta).c(tok::MUTED).wrap())));
+        notes.push(hint.to_string());
     }
-    Some(row)
+    if notes.is_empty() {
+        return Some(row);
+    }
+    let mut col = ui.bx(s().col().gap(0.4)).child(row);
+    for n in notes {
+        col = col.child(ui.text(n, T::new(Ty::Meta).c(tok::MUTED).wrap()));
+    }
+    Some(col)
 }
 
 /// "12 min" or "1.5 h" (GamePanels.tsx fmtHours).
@@ -405,6 +421,28 @@ pub fn start_progress(ui: &mut Ui, start: &Start, now: f64) -> Option<El> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool(name: &str, label: &str, kind: &str) -> crate::data::model::ProtonTool {
+        crate::data::model::ProtonTool { name: name.into(), label: label.into(), kind: kind.into(), stale: false }
+    }
+
+    #[test]
+    fn the_default_is_the_build_valve_tested_the_game_with() {
+        let mut st = ProtonStatus {
+            tools: vec![tool("proton_11", "Proton 11.0", "valve"), tool("proton_experimental", "Proton Experimental", "experimental"), tool("GE-Proton11-16", "GE-Proton11-16", "ge")],
+            global: Some("proton_11".into()),
+            ..Default::default()
+        };
+        let row = |st: &ProtonStatus| entries(st).into_iter().map(|e| (e.label, e.name, e.on)).collect::<Vec<_>>();
+        assert_eq!(row(&st)[0], ("Proton 11.0".into(), None, true));
+        // Valve tested it on Experimental: that is the default, listed once.
+        st.tested = Some("proton_experimental".into());
+        st.tested_label = Some("Proton Experimental".into());
+        assert_eq!(row(&st), [("Proton Experimental".into(), None, true), ("GE-Proton11-16".into(), Some("GE-Proton11-16".into()), false)]);
+        // The player's own choice is on, the default off.
+        st.game = Some("GE-Proton11-16".into());
+        assert_eq!(row(&st), [("Proton Experimental".into(), None, false), ("GE-Proton11-16".into(), Some("GE-Proton11-16".into()), true)]);
+    }
 
     #[test]
     fn finds_video_files_and_unity_clips() {

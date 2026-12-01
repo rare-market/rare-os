@@ -37,6 +37,11 @@ Rare keeps the Rare and Quick buttons away from Steam, using InputPlumber interc
 - **Install scripts are not the game.** Steam runs a game's install script under `reaper ... AppId=<id> Install=1` before the game. It no longer counts as the game starting and ending (that read as "didn't start" while Steam waited on the cloud conflict).
 - **The Rare button** while a Steam game is starting acts as on the launcher (Rare is what is on screen).
 
+## Which Proton a Steam game runs on
+
+- **The global default is Valve's newest stable Proton** (`steamcfg::apply_defaults`), set once when the player has none, even before Steam installed it. Without it a fresh device stays on Steam's own default, Proton Experimental, which moves daily.
+- **A game Valve verified on another build runs on that build** (`steamcfg::apply_tested`): Steam's app info says which Proton Valve tested each game with on Steam Deck (`recommended_runtime`). Rare starts Steam without `-steamdeck`, so Rare writes that choice into Steam's own per-game table at every Steam start. A choice the player makes in Steam or on the game page always wins and is never changed.
+
 ## Steam's sign-in and Steam Guard
 
 Steam Guard is Steam's own check: after the password, Steam asks for a code it emails, or for an approval in the Steam Mobile app. Scanning Steam's QR code with the Steam Mobile app signs in and passes Steam Guard in one step. Rare never sees any of it; its job is to get Steam's sign-in on screen.

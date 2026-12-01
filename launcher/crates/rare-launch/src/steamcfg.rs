@@ -27,6 +27,15 @@ const STEAM: [&str; 4] = ["InstallConfigStore", "Software", "Valve", "Steam"];
 const SHADER_BG: [&str; 6] = ["InstallConfigStore", "Software", "Valve", "Steam", "ShaderCacheManager", "EnableShaderBackgroundProcessing"];
 const PRIORITY_GLOBAL: &str = "75";
 const PRIORITY_GAME: &str = "250";
+/// A per-game mapping Rare wrote because Valve tested the game with that tool (`apply_tested`):
+/// between Steam's global default (75) and a choice made in Steam or on the game page (250), and
+/// how Rare tells its own mappings from the player's.
+const PRIORITY_TESTED: &str = "200";
+/// Valve's newest stable Proton (Steam's internal name and folder name). Steam installs a mapped
+/// Valve tool on its own the first time a game needs it, so the default does not wait for it to be
+/// installed. Raise this when Valve ships a new stable major (its appid goes into
+/// rare_library::steam::TOOL_APPIDS too).
+const NEWEST_STABLE: (&str, &str, u32) = ("proton_11", "Proton 11.0", 11);
 
 fn steam_path<'a>(extra: &[&'a str]) -> Vec<&'a str> {
     let mut v = STEAM.to_vec();
@@ -125,6 +134,80 @@ fn valve_experimental(libs: &[PathBuf]) -> Option<Tool> {
     })
 }
 
+/// The Valve build a device defaults to: the newest stable Proton installed, or `NEWEST_STABLE`
+/// when nothing that new is installed yet (a fresh device has no Proton at all until Steam fetches
+/// one for the first Windows game, and Steam's own default then is Proton Experimental).
+fn stable_default(libs: &[PathBuf]) -> Tool {
+    let (name, label, major) = NEWEST_STABLE;
+    match valve_stable(libs) {
+        Some(t) if t.name.strip_prefix("proton_").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n >= major) => t,
+        _ => Tool { name: name.into(), label: label.into(), kind: "valve".into(), stale: false },
+    }
+}
+
+/// Steam's internal tool name for the runtime Valve tested a game with on Steam Deck
+/// (appinfo `recommended_runtime`, see `rare_library::appinfo::AppMeta::runtime`). None for
+/// "proton-stable" (the default covers it), a native build, and anything not understood.
+///   "proton-experimental" -> proton_experimental, "proton-hotfix" -> proton_hotfix,
+///   "proton-11.0-beta" -> proton_11, "proton-9.0-4" -> proton_9, "proton-6.3" -> proton_63
+///   (Valve names N.0 builds proton_N and older point releases proton_NM).
+pub fn tested_tool(runtime: &str) -> Option<String> {
+    let r = runtime.trim().to_ascii_lowercase();
+    match r.as_str() {
+        "proton-experimental" => return Some("proton_experimental".into()),
+        "proton-hotfix" => return Some("proton_hotfix".into()),
+        _ => {}
+    }
+    let v = r.strip_prefix("proton-")?;
+    let num = v.split('-').next()?;
+    let (a, b) = num.split_once('.').unwrap_or((num, "0"));
+    let (a, b) = (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
+    if !(3..100).contains(&a) {
+        return None;
+    }
+    Some(if b == 0 { format!("proton_{a}") } else { format!("proton_{a}{b}") })
+}
+
+/// How the game page names a tool that may not be installed yet.
+fn tool_label(name: &str, tools: &[Tool]) -> String {
+    if let Some(t) = tools.iter().find(|t| t.name == name) {
+        return t.label.clone();
+    }
+    match name {
+        "proton_experimental" => "Proton Experimental".into(),
+        "proton_hotfix" => "Proton Hotfix".into(),
+        n => match n.strip_prefix("proton_").and_then(|v| v.parse::<u32>().ok()) {
+            Some(v) if v >= 7 => format!("Proton {v}.0"),
+            _ => n.into(),
+        },
+    }
+}
+
+/// Installed Steam apps (appmanifest_<id>.acf in every library Steam knows).
+fn installed_appids(root: &Path) -> std::collections::HashSet<u32> {
+    let mut out = std::collections::HashSet::new();
+    for lib in rare_library::steam::registered_libraries(root) {
+        let Ok(rd) = fs::read_dir(lib.join("steamapps")) else { continue };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if let Some(id) = n.strip_prefix("appmanifest_").and_then(|x| x.strip_suffix(".acf")).and_then(|x| x.parse::<u32>().ok()) {
+                out.insert(id);
+            }
+        }
+    }
+    out
+}
+
+/// The tool Valve tested each of `appids` with, when it is not Valve's stable build (Windows games
+/// only; a game with a Linux build runs natively).
+fn tested_tools(root: &Path, appids: &std::collections::HashSet<u32>) -> std::collections::HashMap<u32, String> {
+    rare_library::appinfo::read(root, appids)
+        .into_iter()
+        .filter(|(_, m)| !m.oslist.split(',').any(|o| o.trim() == "linux"))
+        .filter_map(|(id, m)| Some((id, tested_tool(&m.runtime)?)))
+        .collect()
+}
+
 /// Tools in compatibilitytools.d, named by the first key of their compatibilitytool.vdf.
 fn community_tools(root: &Path) -> Vec<Tool> {
     let mut out = Vec::new();
@@ -167,18 +250,107 @@ pub struct ProtonStatus {
     pub tools: Vec<Tool>,
     /// Steam's global default tool, if one is set.
     pub global: Option<String>,
-    /// The per-game override for the asked app, if one is set.
+    /// The per-game override for the asked app, if one is set (in Steam or on the game page; not
+    /// the one Rare keeps for `tested`).
     pub game: Option<String>,
     /// Community kinds ("ge", "cachyos") with nothing installed yet.
     pub installable: Vec<String>,
+    /// The tool Valve tested this game with on Steam Deck, when it isn't Valve's stable build: the
+    /// game runs on it unless the player picks another (`apply_tested`).
+    pub tested: Option<String>,
+    /// `tested`'s name for people ("Proton 11.0"), also when it isn't installed yet.
+    pub tested_label: Option<String>,
+}
+
+fn mapping(text: &str, id: &str) -> Option<(String, String)> {
+    let name = vdf::get(text, &steam_path(&["CompatToolMapping", id, "name"])).ok().flatten().filter(|s| !s.is_empty())?;
+    let prio = vdf::get(text, &steam_path(&["CompatToolMapping", id, "priority"])).ok().flatten().unwrap_or_default();
+    Some((name, prio))
 }
 
 pub fn status(root: &Path, appid: Option<u64>) -> ProtonStatus {
     let text = fs::read_to_string(config_path(root)).unwrap_or_default();
-    let tool_of = |id: &str| vdf::get(&text, &steam_path(&["CompatToolMapping", id, "name"])).ok().flatten().filter(|s| !s.is_empty());
     let tools = tools(root);
     let installable = ["ge", "cachyos"].iter().filter(|k| !tools.iter().any(|t| t.kind == **k)).map(|k| k.to_string()).collect();
-    ProtonStatus { global: tool_of("0"), game: appid.and_then(|a| tool_of(&a.to_string())), tools, installable }
+    let game = appid.and_then(|a| mapping(&text, &a.to_string())).filter(|(_, p)| p != PRIORITY_TESTED).map(|(n, _)| n);
+    let global = mapping(&text, "0").map(|(n, _)| n);
+    let tested = appid
+        .and_then(|a| u32::try_from(a).ok())
+        .and_then(|a| tested_tools(root, &std::collections::HashSet::from([a])).remove(&a))
+        .filter(|t| Some(t) != global.as_ref());
+    let tested_label = tested.as_deref().map(|t| tool_label(t, &tools));
+    ProtonStatus { global, game, tools, installable, tested, tested_label }
+}
+
+/// Drops one app's mapping, and the table when that was its last entry.
+fn remove_mapping(text: &str, id: &str) -> Result<String, String> {
+    let t = vdf::remove(text, &steam_path(&["CompatToolMapping", id]))?;
+    let map = steam_path(&["CompatToolMapping"]);
+    if vdf::has(&t, &map)? && vdf::keys(&t, &map)?.is_empty() {
+        vdf::remove(&t, &map)
+    } else {
+        Ok(t)
+    }
+}
+
+/// The per-game mappings for the tools Valve tested games with (`tested`), in config.vdf text:
+/// added for every installed game that has one and no mapping of the player's, changed when Valve's
+/// choice changes, and dropped when there is none any more or it is the global default. Mappings
+/// the player made (any other priority) are never touched.
+fn with_tested(text: &str, tested: &std::collections::HashMap<u32, String>, installed: &std::collections::HashSet<u32>) -> Result<String, String> {
+    let mut t = text.to_string();
+    let global = mapping(&t, "0").map(|(n, _)| n);
+    let mut ids: Vec<u32> = installed.iter().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let key = id.to_string();
+        let have = mapping(&t, &key);
+        if have.as_ref().is_some_and(|(_, p)| p != PRIORITY_TESTED) {
+            continue;
+        }
+        let want = tested.get(&id).filter(|w| Some(*w) != global.as_ref());
+        match (want, have) {
+            (Some(w), Some((n, _))) if *w == n => {}
+            (Some(w), _) => t = set_mapping(&t, &key, w, PRIORITY_TESTED)?,
+            (None, Some(_)) => t = remove_mapping(&t, &key)?,
+            (None, None) => {}
+        }
+    }
+    Ok(t)
+}
+
+/// Every installed Steam game runs on the tool Valve tested it with on Steam Deck, unless the player
+/// chose one. Rare starts Steam without -steamdeck (image/build/build.sh), so Steam runs as a
+/// desktop client, and nothing confirms that a desktop client follows Valve's per-game choice
+/// rather than the global default. A game Valve verified on another build (No Rest for the Wicked:
+/// "proton-11.0-beta", 2026-07-30) then starts on whatever the default is, and ProtonDB has it
+/// crashing right after Play on Bazzite until a specific Proton is forced. Written as a mapping of
+/// the player's would be, so Steam honours it either way. Steam must be closed. Returns the app ids
+/// whose mapping changed.
+pub fn apply_tested(root: &Path, still_closed: &dyn Fn() -> bool) -> Result<Vec<u32>, String> {
+    if !still_closed() || !config_path(root).is_file() {
+        return Ok(Vec::new());
+    }
+    let installed = installed_appids(root);
+    if installed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tested = tested_tools(root, &installed);
+    let changed = std::cell::RefCell::new(Vec::new());
+    edit_config(&config_path(root), still_closed, &|text| {
+        let t = with_tested(text, &tested, &installed)?;
+        let mut c = changed.borrow_mut();
+        c.clear();
+        for id in &installed {
+            if mapping(text, &id.to_string()) != mapping(&t, &id.to_string()) {
+                c.push(*id);
+            }
+        }
+        Ok(t)
+    })?;
+    let mut c = changed.into_inner();
+    c.sort_unstable();
+    Ok(c)
 }
 
 fn set_mapping(text: &str, id: &str, name: &str, priority: &str) -> Result<String, String> {
@@ -198,40 +370,42 @@ pub fn set_game_tool(root: &Path, appid: u64, tool: Option<&str>, still_closed: 
             return Err(format!("{t} is not installed."));
         }
     }
+    // Back to the default: the tool Valve tested the game with when there is one, else Steam's global.
+    let tested = match (tool, u32::try_from(appid)) {
+        (None, Ok(a)) => tested_tools(root, &std::collections::HashSet::from([a])),
+        _ => Default::default(),
+    };
     edit_config(&config_path(root), still_closed, &|text| match tool {
         Some(t) => set_mapping(text, &id, t, PRIORITY_GAME),
         None => {
-            let t = vdf::remove(text, &steam_path(&["CompatToolMapping", &id]))?;
-            // Don't leave an empty table behind when it was ours alone.
-            let map = steam_path(&["CompatToolMapping"]);
-            if vdf::has(&t, &map)? && vdf::keys(&t, &map)?.is_empty() {
-                vdf::remove(&t, &map)
-            } else {
-                Ok(t)
+            let t = if mapping(text, &id).is_some() { remove_mapping(text, &id)? } else { text.to_string() };
+            match u32::try_from(appid) {
+                Ok(a) => with_tested(&t, &tested, &std::collections::HashSet::from([a])),
+                Err(_) => Ok(t),
             }
         }
     })
     .map(|_| ())
 }
 
-/// Device defaults, once: Valve's stable Proton as the global tool when the user has not chosen one,
-/// and background Vulkan shader processing off (shader pre-caching stays on). Nothing is touched
-/// while Steam runs, and nothing the user already set is overridden. Returns what changed.
+/// Device defaults, once: Valve's stable Proton as the global tool when the user has not chosen one
+/// (`stable_default`: named even before Steam installed it, so a fresh device never stays on Steam's
+/// own default, Proton Experimental), and background Vulkan shader processing off (shader
+/// pre-caching stays on). Nothing is touched while Steam runs, and nothing the user already set is
+/// overridden. Returns what changed.
 pub fn apply_defaults(root: &Path, marker: &Path, still_closed: &dyn Fn() -> bool) -> Result<Vec<&'static str>, String> {
     if marker.exists() || !still_closed() || !config_path(root).is_file() {
         return Ok(Vec::new());
     }
     let libs = rare_library::steam::registered_libraries(root);
-    let stable = valve_stable(&libs);
+    let stable = stable_default(&libs);
     let changed = std::cell::RefCell::new(Vec::new());
     edit_config(&config_path(root), still_closed, &|text| {
         let mut t = text.to_string();
         changed.borrow_mut().clear();
-        if let Some(s) = &stable {
-            if !vdf::has(&t, &steam_path(&["CompatToolMapping", "0"]))? {
-                t = set_mapping(&t, "0", &s.name, PRIORITY_GLOBAL)?;
-                changed.borrow_mut().push("proton");
-            }
+        if !vdf::has(&t, &steam_path(&["CompatToolMapping", "0"]))? {
+            t = set_mapping(&t, "0", &stable.name, PRIORITY_GLOBAL)?;
+            changed.borrow_mut().push("proton");
         }
         if !vdf::has(&t, &SHADER_BG)? {
             t = vdf::set(&t, &SHADER_BG, "0")?;
@@ -246,8 +420,10 @@ pub fn apply_defaults(root: &Path, marker: &Path, still_closed: &dyn Fn() -> boo
     Ok(changed.into_inner())
 }
 
+/// v2: v1 set the global Proton only when a stable build was already installed, which on a fresh
+/// device it never was by the time Steam had a config, so those devices stayed on Steam's default.
 fn defaults_marker() -> PathBuf {
-    dirs::data_dir().unwrap_or_default().join("rare/steam-defaults-v1")
+    dirs::data_dir().unwrap_or_default().join("rare/steam-defaults-v2")
 }
 
 /// Called right before the launcher starts Steam. Never fails the start.
@@ -260,6 +436,11 @@ pub fn prepare_start() {
         Ok(c) if !c.is_empty() => eprintln!("[steamcfg] applied defaults: {}", c.join(", ")),
         Ok(_) => {}
         Err(e) => eprintln!("[steamcfg] defaults skipped: {e}"),
+    }
+    match apply_tested(&root, &|| !crate::launch::steam_running()) {
+        Ok(c) if !c.is_empty() => eprintln!("[steamcfg] Valve-tested Proton set for {c:?}"),
+        Ok(_) => {}
+        Err(e) => eprintln!("[steamcfg] Valve-tested Proton skipped: {e}"),
     }
 }
 
@@ -574,6 +755,151 @@ mod tests {
         assert_eq!(status(&root, Some(1)).game, None);
         set_game_tool(&root, 1145360, None, OPEN).unwrap();
         assert_eq!(fs::read_to_string(config_path(&root)).unwrap(), CFG);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// appcache/appinfo.vdf (format 0x28, keys inline) with (appid, oslist, recommended_runtime).
+    fn appinfo(apps: &[(u32, &str, &str)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(0x0756_4428u32.to_le_bytes());
+        b.extend(1u32.to_le_bytes());
+        for (id, os, rt) in apps {
+            let mut kv = Vec::new();
+            let open = |kv: &mut Vec<u8>, k: &str| {
+                kv.push(0);
+                kv.extend(k.as_bytes());
+                kv.push(0);
+            };
+            let put = |kv: &mut Vec<u8>, k: &str, v: &str| {
+                kv.push(1);
+                kv.extend(k.as_bytes());
+                kv.push(0);
+                kv.extend(v.as_bytes());
+                kv.push(0);
+            };
+            open(&mut kv, "appinfo");
+            open(&mut kv, "common");
+            put(&mut kv, "name", &format!("Game {id}"));
+            put(&mut kv, "type", "Game");
+            put(&mut kv, "oslist", os);
+            open(&mut kv, "steam_deck_compatibility");
+            put(&mut kv, "category", "3");
+            open(&mut kv, "configuration");
+            put(&mut kv, "recommended_runtime", rt);
+            kv.extend([8, 8, 8, 8, 8]);
+            let mut entry = vec![0u8; 4 + 4 + 8 + 20 + 4 + 20];
+            entry.extend(kv);
+            b.extend(id.to_le_bytes());
+            b.extend((entry.len() as u32).to_le_bytes());
+            b.extend(entry);
+        }
+        b.extend(0u32.to_le_bytes());
+        b
+    }
+
+    /// `fixture` plus installed games (appmanifests in the root's own library) and their app info.
+    fn with_games(config: &str, apps: &[(u32, &str, &str)]) -> PathBuf {
+        let root = fixture(config);
+        fs::create_dir_all(root.join("appcache")).unwrap();
+        fs::write(root.join("appcache/appinfo.vdf"), appinfo(apps)).unwrap();
+        for (id, _, _) in apps {
+            fs::write(root.join(format!("steamapps/appmanifest_{id}.acf")), format!("\"AppState\"\n{{\n\t\"appid\"\t\t\"{id}\"\n}}\n")).unwrap();
+        }
+        root
+    }
+
+    fn mapping_of(root: &Path, id: &str) -> Option<(String, String)> {
+        mapping(&fs::read_to_string(config_path(root)).unwrap(), id)
+    }
+
+    #[test]
+    fn tested_runtimes_name_steams_tools() {
+        assert_eq!(tested_tool("proton-11.0-beta").as_deref(), Some("proton_11"));
+        assert_eq!(tested_tool("proton-9.0-4").as_deref(), Some("proton_9"));
+        assert_eq!(tested_tool("Proton-Experimental").as_deref(), Some("proton_experimental"));
+        assert_eq!(tested_tool("proton-hotfix").as_deref(), Some("proton_hotfix"));
+        assert_eq!(tested_tool("proton-6.3").as_deref(), Some("proton_63"));
+        assert_eq!(tested_tool("proton-8").as_deref(), Some("proton_8"));
+        for none in ["proton-stable", "native", "", "proton-", "proton-x.y", "steamlinuxruntime"] {
+            assert_eq!(tested_tool(none), None, "{none}");
+        }
+        assert_eq!(tool_label("proton_9", &[]), "Proton 9.0");
+        assert_eq!(tool_label("proton_experimental", &[]), "Proton Experimental");
+    }
+
+    #[test]
+    fn a_fresh_device_defaults_to_valves_newest_stable_before_it_is_installed() {
+        let root = fixture(CFG);
+        for p in ["Proton 10.0", "Proton 11.0", "Proton - Experimental"] {
+            fs::remove_dir_all(root.join("steamapps/common").join(p)).unwrap();
+        }
+        // Steam's own default on a fresh client is Proton Experimental (its compat_log: "Mapping
+        // AppID 0 to tool "proton_experimental" with priority 75"); Rare names the stable build.
+        assert_eq!(apply_defaults(&root, &root.join("marker"), OPEN).unwrap(), ["proton", "shader-background"]);
+        assert_eq!(status(&root, None).global.as_deref(), Some(NEWEST_STABLE.0));
+        fs::remove_dir_all(&root).unwrap();
+        // An older stable build installed is not enough; a newer one is kept.
+        let root = fixture(CFG);
+        fs::remove_dir_all(root.join("steamapps/common/Proton 11.0")).unwrap();
+        assert_eq!(stable_default(&[root.clone()]).name, "proton_11");
+        fs::create_dir_all(root.join("steamapps/common/Proton 12.0")).unwrap();
+        fs::write(root.join("steamapps/common/Proton 12.0/proton"), "").unwrap();
+        assert_eq!(stable_default(&[root.clone()]).name, "proton_12");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn games_run_on_what_valve_tested_them_with_unless_the_player_chose() {
+        let cfg = CFG.replace("\t\t\t\t\"ShaderCacheManager\"", "\t\t\t\t\"CompatToolMapping\"\n\t\t\t\t{\n\t\t\t\t\t\"0\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"proton_10\"\n\t\t\t\t\t\t\"config\"\t\t\"\"\n\t\t\t\t\t\t\"priority\"\t\t\"75\"\n\t\t\t\t\t}\n\t\t\t\t\t\"600\"\n\t\t\t\t\t{\n\t\t\t\t\t\t\"name\"\t\t\"GE-Proton11-16\"\n\t\t\t\t\t\t\"config\"\t\t\"\"\n\t\t\t\t\t\t\"priority\"\t\t\"250\"\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t\t\"ShaderCacheManager\"");
+        let root = with_games(
+            &cfg,
+            &[
+                (1371980, "windows", "proton-11.0-beta"), // No Rest for the Wicked
+                (291550, "windows,macos", "proton-stable"), // Brawlhalla
+                (400, "windows", "proton-experimental"),
+                (500, "windows,linux", "proton-9.0"),     // has a Linux build: native
+                (600, "windows", "proton-experimental"),  // the player chose GE-Proton
+            ],
+        );
+        assert_eq!(apply_tested(&root, OPEN).unwrap(), [400, 1371980]);
+        assert_eq!(mapping_of(&root, "1371980"), Some(("proton_11".into(), "200".into())));
+        assert_eq!(mapping_of(&root, "400"), Some(("proton_experimental".into(), "200".into())));
+        assert_eq!(mapping_of(&root, "291550"), None, "stable: the global default covers it");
+        assert_eq!(mapping_of(&root, "500"), None);
+        assert_eq!(mapping_of(&root, "600"), Some(("GE-Proton11-16".into(), "250".into())));
+        assert_eq!(mapping_of(&root, "0"), Some(("proton_10".into(), "75".into())));
+        // Applying again changes nothing.
+        let once = fs::read_to_string(config_path(&root)).unwrap();
+        assert!(apply_tested(&root, OPEN).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(config_path(&root)).unwrap(), once);
+        // The game page: the tested tool is the default, not the player's choice.
+        let st = status(&root, Some(1371980));
+        assert_eq!((st.game, st.tested.as_deref(), st.tested_label.as_deref()), (None, Some("proton_11"), Some("Proton 11.0")));
+        assert_eq!(status(&root, Some(600)).game.as_deref(), Some("GE-Proton11-16"));
+        assert_eq!(status(&root, Some(291550)).tested, None);
+        // The player picks a tool, then goes back to the default: Valve's choice again.
+        set_game_tool(&root, 400, Some("proton_11"), OPEN).unwrap();
+        assert_eq!(mapping_of(&root, "400"), Some(("proton_11".into(), "250".into())));
+        assert!(apply_tested(&root, OPEN).unwrap().is_empty(), "the player's choice stays");
+        set_game_tool(&root, 400, None, OPEN).unwrap();
+        assert_eq!(mapping_of(&root, "400"), Some(("proton_experimental".into(), "200".into())));
+        // Nothing is written while Steam runs.
+        fs::write(root.join("appcache/appinfo.vdf"), appinfo(&[(1371980, "windows", "proton-stable")])).unwrap();
+        assert!(apply_tested(&root, &|| false).unwrap().is_empty());
+        // Valve's choice is now the stable build: Rare's mapping goes, the player's stays.
+        assert_eq!(apply_tested(&root, OPEN).unwrap(), [400, 1371980]);
+        assert_eq!(mapping_of(&root, "1371980"), None);
+        assert_eq!(mapping_of(&root, "600"), Some(("GE-Proton11-16".into(), "250".into())));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_tested_tool_equal_to_the_global_default_needs_no_mapping() {
+        let root = with_games(CFG, &[(1371980, "windows", "proton-11.0-beta")]);
+        apply_defaults(&root, &root.join("marker"), OPEN).unwrap();
+        assert!(apply_tested(&root, OPEN).unwrap().is_empty());
+        assert_eq!(mapping_of(&root, "1371980"), None);
+        assert_eq!(status(&root, Some(1371980)).tested, None);
         fs::remove_dir_all(root).unwrap();
     }
 

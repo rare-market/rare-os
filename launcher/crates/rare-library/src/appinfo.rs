@@ -23,6 +23,12 @@ pub struct AppMeta {
     pub download: u64,
     /// The licence agreements Steam asks the player to accept on install (common/eulas).
     pub eulas: Vec<Eula>,
+    /// common/oslist, lowercase ("windows", "windows,linux", ...).
+    pub oslist: String,
+    /// The runtime Valve tested the game with for Steam Deck Verified
+    /// (common/steam_deck_compatibility/configuration/recommended_runtime): "proton-stable",
+    /// "proton-experimental", "proton-11.0-beta", "native", ... Empty when Valve never tested it.
+    pub runtime: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
@@ -202,6 +208,14 @@ fn meta(appid: u32, root: &Kv) -> Option<AppMeta> {
                     .collect()
             })
             .unwrap_or_default(),
+        oslist: common.str("oslist").unwrap_or_default().to_lowercase(),
+        runtime: common
+            .get("steam_deck_compatibility")
+            .and_then(|d| d.get("configuration"))
+            .and_then(|c| c.str("recommended_runtime"))
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase(),
     })
 }
 
@@ -341,7 +355,7 @@ mod tests {
 
     /// Builds a 0x29 file with one app.
     fn file(appid: u32) -> Vec<u8> {
-        let strings = ["appinfo", "common", "name", "type", "oslist", "config", "installdir", "depots", "manifests", "public", "size", "download", "sharedinstall", "language", "101", "102", "103", "104"];
+        let strings = ["appinfo", "common", "name", "type", "oslist", "config", "installdir", "depots", "manifests", "public", "size", "download", "sharedinstall", "language", "101", "102", "103", "104", "steam_deck_compatibility", "configuration", "recommended_runtime"];
         let k = |s: &str| (strings.iter().position(|x| *x == s).unwrap() as u32).to_le_bytes();
         let mut kv = Vec::new();
         let open = |kv: &mut Vec<u8>, name: &str| {
@@ -359,6 +373,10 @@ mod tests {
         str_(&mut kv, "name", "Game  Two");
         str_(&mut kv, "type", "Game");
         str_(&mut kv, "oslist", "windows");
+        open(&mut kv, "steam_deck_compatibility");
+        open(&mut kv, "configuration");
+        str_(&mut kv, "recommended_runtime", "proton-11.0-beta");
+        kv.extend([8, 8]);
         kv.push(8);
         open(&mut kv, "config");
         str_(&mut kv, "installdir", "GameTwo");
@@ -411,6 +429,8 @@ mod tests {
         assert_eq!((a.name.as_str(), a.kind.as_str(), a.installdir.as_str()), ("Game Two", "game", "GameTwo"));
         // The Windows depot and the English one; not the redistributable or the French one.
         assert_eq!((a.size, a.download), (1050, 2));
+        // What Valve tested it with for Steam Deck Verified (No Rest for the Wicked's, 2026-07-30).
+        assert_eq!((a.oslist.as_str(), a.runtime.as_str()), ("windows", "proton-11.0-beta"));
         assert!(parse(&b, Some(&HashSet::from([1]))).is_empty());
         assert!(parse(b"junk", None).is_empty());
     }

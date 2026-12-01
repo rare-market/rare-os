@@ -477,6 +477,8 @@ impl Backend for Mock {
             global: Some("proton_9".into()),
             game: (appid % 2 == 0).then(|| "GE-Proton9-27".into()),
             installable: vec!["cachyos".into()],
+            tested: (appid % 3 == 0).then(|| "proton_experimental".into()),
+            tested_label: (appid % 3 == 0).then(|| "Proton Experimental".into()),
         })
     }
     fn proton_set_game(&self, _appid: u64, _tool: Option<&str>) -> Result<(), String> {

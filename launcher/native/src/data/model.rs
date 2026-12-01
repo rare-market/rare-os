@@ -189,6 +189,11 @@ pub struct ProtonStatus {
     pub game: Option<String>,
     #[serde(default)]
     pub installable: Vec<String>,
+    /// The tool Valve tested the game with on Steam Deck, when not its stable build (the default).
+    #[serde(default)]
+    pub tested: Option<String>,
+    #[serde(default)]
+    pub tested_label: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
