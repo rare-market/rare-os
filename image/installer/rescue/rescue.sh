@@ -158,6 +158,33 @@ umount_all() {
     MOUNT_RW=0
     return 0
 }
+# While the menu only looks, the internal drive's partitions are also read-only at the block layer: a read-only
+# mount alone still lets XFS write its log and superblock (the VM's idle test saw the drive change with nothing
+# chosen). An option that writes lifts the flag for exactly the partitions it writes, and puts it back after.
+# Only partitions: a read-only whole drive makes every partition on it read-only too.
+RO_DEVS=()
+hold_ro() {
+    local d; for d in "$@"; do
+        [[ -n "$d" ]] && blockdev --setro "$d" 2>/dev/null || continue
+        case " ${RO_DEVS[*]} " in *" $d "*) ;; *) RO_DEVS+=("$d") ;; esac
+    done
+    return 0
+}
+lift_ro() { local d; for d in "$@"; do [[ -n "$d" ]] && blockdev --setrw "$d" 2>/dev/null; done; return 0; }
+release_ro() { (( ${#RO_DEVS[@]} )) && lift_ro "${RO_DEVS[@]}"; RO_DEVS=(); return 0; }
+# mount DEV on DIR read-only (OPTS added). A filesystem whose journal must be replayed first cannot be mounted from
+# a read-only device; it then mounts the way any system start would, replaying the journal, and the log says so.
+mount_look() {
+    local o="ro${3:+,$3}"
+    mount -o "$o" "$1" "$2" 2>/dev/null && return 0
+    case " ${RO_DEVS[*]} " in *" $1 "*) ;; *) return 1 ;; esac
+    lift_ro "$1"
+    if mount -o "$o" "$1" "$2" 2>/dev/null; then
+        log "$1: mounted after replaying its journal"; hold_ro "$1"; return 0
+    fi
+    hold_ro "$1"; return 1
+}
+
 # 0 when nothing of ours is mounted any more (the installer is about to repartition the drive).
 all_unmounted() {
     local m; for m in "$USBMNT" "$ESPMNT" "$SYSROOT/boot" "$SYSROOT" "$PROBE"; do mounted "$m" && return 1; done
@@ -170,6 +197,8 @@ find_sysroot() {
     SYS_OK=0 SYS_WHY="" ROOTDEV="" ROOTOPT="" BOOTDEV="" ESPDEV=""
     DISK="$(rl_pick_disk /sys/block "$SRC")"
     [[ -n "$DISK" ]] || { SYS_WHY="No internal drive was found."; return; }
+    # shellcheck disable=SC2046 # one device name per line
+    hold_ro $(lsblk -nrpo NAME,TYPE "/dev/$DISK" | awk '$2 == "part" { print $1 }')
     local p fs pt roots=() opts=() crypt=0 o r esps=() boots=()
     while read -r p; do
         fs="$(lsblk -ndo FSTYPE "$p" 2>/dev/null)"; pt="$(lsblk -ndo PARTTYPE "$p" 2>/dev/null)"
@@ -179,14 +208,14 @@ find_sysroot() {
         # A separate boot partition is known by what it holds (ostree's loader entries at its top), not by its
         # label: anaconda leaves /boot unlabelled (Rare OS's own USB installer, GameOS's and Bazzite's).
         umount "$PROBE" 2>/dev/null
-        if mount -o ro "$p" "$PROBE" 2>/dev/null; then
+        if mount_look "$p" "$PROBE"; then
             if rl_boot_reason "$PROBE" >/dev/null; then boots+=("$p"); umount "$PROBE"; continue; fi
             umount "$PROBE"
         fi
         for o in "" "subvol=root"; do
             [[ -n "$o" && "$fs" != btrfs ]] && continue
             umount "$PROBE" 2>/dev/null
-            mount -o "ro${o:+,$o}" "$p" "$PROBE" 2>/dev/null || continue
+            mount_look "$p" "$PROBE" "$o" || continue
             if rl_sysroot_reason "$PROBE" >/dev/null; then roots+=("$p"); opts+=("$o"); umount "$PROBE"; break; fi
             umount "$PROBE"
         done
@@ -202,11 +231,11 @@ find_sysroot() {
     (( ${#boots[@]} <= 1 )) || { SYS_WHY="The internal drive has ${#boots[@]} boot partitions with ostree boot entries, so Rare Rescue will not guess."; return; }
     (( ${#boots[@]} == 1 )) && BOOTDEV="${boots[0]}"
     ROOTDEV="${roots[0]}" ROOTOPT="${opts[0]}"
-    mount -o "ro${ROOTOPT:+,$ROOTOPT}" "$ROOTDEV" "$SYSROOT" 2>/dev/null || { SYS_WHY="The system partition would not mount."; return; }
+    mount_look "$ROOTDEV" "$SYSROOT" "$ROOTOPT" || { SYS_WHY="The system partition would not mount."; return; }
     # A separate boot partition (GameOS, Bazzite's and Rare OS's own installer) is mounted over /boot; a stock bootc
     # disk keeps /boot in the root.
     if [[ -n "$BOOTDEV" ]]; then
-        mount -o ro "$BOOTDEV" "$SYSROOT/boot" 2>/dev/null || { SYS_WHY="The boot partition would not mount."; umount "$SYSROOT"; return; }
+        mount_look "$BOOTDEV" "$SYSROOT/boot" || { SYS_WHY="The boot partition would not mount."; umount "$SYSROOT"; return; }
     fi
     if ! r="$(rl_boot_reason "$SYSROOT/boot")"; then SYS_WHY="Not a layout Rare Rescue knows: $r."; umount_all; return; fi
     SYS_OK=1
@@ -215,6 +244,7 @@ find_sysroot() {
 # remount everything read-write (for an option that writes) or read-only again.
 set_rw() {
     local m
+    lift_ro "$ROOTDEV" "$BOOTDEV"
     for m in "$SYSROOT" "$SYSROOT/boot"; do mounted "$m" && { quiet mount -o remount,rw "$m" || { set_ro; return 1; }; }; done
     MOUNT_RW=1
 }
@@ -222,12 +252,14 @@ set_ro() {
     sync
     local m; for m in "$SYSROOT/boot" "$SYSROOT"; do mounted "$m" && quiet mount -o remount,ro "$m"; done
     mounted "$ESPMNT" && quiet umount "$ESPMNT"
+    hold_ro "$ROOTDEV" "$BOOTDEV" "$ESPDEV"
     MOUNT_RW=0
     return 0
 }
 esp_mount() { # $1 = ro|rw
     mounted "$ESPMNT" && umount "$ESPMNT" 2>/dev/null
     [[ -n "$ESPDEV" ]] || return 1
+    if [[ "$1" == rw ]]; then lift_ro "$ESPDEV"; else hold_ro "$ESPDEV"; fi
     quiet mount -t vfat -o "$1,nodev,nosuid,noexec" "$ESPDEV" "$ESPMNT"
 }
 
@@ -250,7 +282,7 @@ find_grubenv() {
 env_unset_counter() {
     find_grubenv
     [[ -n "$GRUBENV" ]] || { log "no grubenv found"; return 1; }
-    [[ "$GRUBENV" == "$ESPMNT"/* ]] && quiet mount -o remount,rw "$ESPMNT"
+    [[ "$GRUBENV" == "$ESPMNT"/* ]] && { lift_ro "$ESPDEV"; quiet mount -o remount,rw "$ESPMNT"; }
     log "grubenv: $GRUBENV: unset boot_counter"
     if command -v grub2-editenv >/dev/null 2>&1; then quiet grub2-editenv "$GRUBENV" unset boot_counter
     else rl_grubenv_set "$GRUBENV" boot_counter -unset; fi
@@ -461,7 +493,7 @@ opt_bootloader() {
     else
         for dst in "${dsts[@]}"; do rm -f "$dst.rescue-new"; done
     fi
-    umount "$ESPMNT"
+    umount "$ESPMNT"; hold_ro "$ESPDEV"
     title "Repair the boot loader"
     if (( ok )); then say "${GRN}Done.${R} The boot loader files match $(kn "$sel")'s. Choose Restart."; [[ -n "$note" ]] && say "$note"
     elif [[ $stage == copy ]]; then say "${RED}It did not work.${R} A file could not be copied, so nothing on the EFI partition was replaced. See the report (option 6)."
@@ -637,6 +669,7 @@ opt_erase() {
         say "Something on the internal drive is still in use, so the erase screen was not started and nothing was erased. Choose Restart, then try again."
         pause; return
     fi
+    release_ro    # the installer partitions this drive next
     input_stop; exec 3<&- 2>/dev/null
     exit 42
 }
@@ -646,8 +679,8 @@ opt_erase() {
 power_off() { umount_all; log "power off"; systemctl poweroff 2>/dev/null || poweroff; sleep 3600; }
 restart() { umount_all; log "restart"; systemctl reboot 2>/dev/null || reboot; sleep 3600; }
 
-trap 'umount_all; exit 1' TERM HUP
-trap 'umount_all; input_stop' EXIT
+trap 'umount_all; release_ro; exit 1' TERM HUP
+trap 'umount_all; release_ro; input_stop' EXIT
 # Secure Boot state (and mokutil) need efivarfs
 [[ -d /sys/firmware/efi/efivars ]] && ! mountpoint -q /sys/firmware/efi/efivars && mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null
 stick_disk

@@ -112,6 +112,10 @@ looked for in `/boot/grub2`, `/boot/efi/EFI/fedora` and on the EFI partition.
 ## Safety rules
 
 - The default selection and any timeout never change anything.
+- While the menu only looks, the internal drive's partitions are read-only at the block layer, not only
+  mounted read-only (a read-only XFS mount can still write its log). An option that writes lifts this for
+  the partitions it writes and restores it afterwards. A filesystem whose journal needs replaying is
+  mounted the way a normal start would, replaying it; the log says so.
 - Every write, including saving a report and the step before the erase screen, shows what it changes and
   needs a deliberate 3-second hold.
 - The internal drive is chosen by the installer's rules: an NVMe drive first, never USB, SD, eMMC,
