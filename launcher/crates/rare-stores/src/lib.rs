@@ -141,6 +141,10 @@ pub struct Owned {
     /// Has cloud saves (Epic: CloudSaveFolder; GOG: known after install).
     #[serde(default)]
     pub cloud: bool,
+    /// Epic: the store that installs it instead of Epic, as Epic writes it ("UbisoftConnect";
+    /// epic::third_party_in). Empty for a game Epic installs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub third_party: String,
 }
 
 #[derive(Serialize, Deserialize, Default)]

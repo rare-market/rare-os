@@ -74,6 +74,23 @@ Not apps: their games sit in the Library like Steam's. Rare runs legendary (Epic
 
 Device checks: `cargo run -p rare-stores --example store_setup -- epic:<app>` runs a game's setup without the UI and prints umu's output, the time and the log's path.
 
+**Done means installed.** legendary and gogdl both exit 0 on some failures, so a job is finished only when the result is on disk. Epic: legendary's output has none of the refusals it exits 0 with (a game another store installs, another legendary holding its install lock, a download that broke off, a repair of a game it doesn't have) and the game is in legendary's `installed.json`. GOG: gogdl's output has no `CRITICAL` line (gogdl 1.3.1 exits 0 when its file writer fails) and no "Could not fetch game data" (a Linux build it couldn't fetch), and the game's folder holds files. Only then does the game get its prefix, Proton and runtimes, and the "finished" notice. Anything else is a failed job with the reason in Downloads.
+
+### Epic games another store installs
+
+Some games Epic sells are installed and run by another store's app: Ubisoft Connect (SKULL AND BONES, Assassin's Creed, Far Cry) or the EA app. Epic's metadata says so (`customAttributes` ThirdPartyManagedApp or ThirdPartyManagedProvider: `UbisoftConnect`, `Origin`, `The EA App`), and `legendary install` only prints "The selected title has to be installed via a third-party store" and exits 0. Rare 0.1.6 took that exit for success: "Download completed" after 6 s, an empty prefix, nothing installed.
+
+Now Rare reads that attribute from legendary's metadata (`~/.config/legendary/metadata/<app>.json`, else the owned list) before an install. The game's page shows **Needs Ubisoft Connect** (or **Needs EA app**) in place of Install, with one line saying Epic sells the game but that store installs and runs it, and that Rare can't install those games yet. Install from anywhere else (the Options menu, Play, an old queued job) gets the same answer instead of a download.
+
+**Guided Ubisoft Connect: the plan (not built yet).** What Heroic does since May 2026, in Rare's terms:
+
+1. Link once. Epic and Ubisoft accounts must be linked (https://www.epicgames.com/id/link/ubisoft, opened in the Browser). `legendary activate --uplay` then redeems the Epic purchases with `partnerLinkType` `ubisoft` on that Ubisoft account; without a link it says "No linked ubisoft account found". Games Epic gives Ubisoft Connect entirely (ThirdPartyManagedProvider) may need no redeem; that has to be checked with a real account.
+2. Install = Ubisoft Connect into the game's prefix. Download `https://static3.cdn.ubi.com/orbit/launcher_installer/UbisoftConnectInstaller.exe` and run it with `/S` through umu-run in `epic-<app>`'s prefix, like Get Battle.net (rare-launch `apps/battlenet.rs`): done when `upc.exe` is in the prefix and the installer closed, not on its exit code. Mark the game as handed to Ubisoft Connect (Heroic keeps `third-party-installed.json`); no game files come from Epic.
+3. First start: `legendary launch <app> --ubisoft --json` gives the `uplay://launch/<id>?AUTH_PASSWORD=<exchange code>...` address; Rare runs `umu-run start <uri>` in the prefix. Ubisoft Connect signs in (its own window: right stick pointer, Y keyboard), downloads the game itself and starts it. Rare counts the game as running while a program from its folder runs, as for Battle.net.
+4. Known trouble on Proton: Ubisoft Connect's window can come up black under Wine's Wayland driver (X11 under gamescope is fine) and has needed Proton Experimental when GE-Proton failed (Heroic issue 5509); Lutris turns its overlay off in `settings.yaml`. umu has no fix entry for Ubisoft Connect itself. SKULL AND BONES uses BattlEye with Proton support on (Steam Deck Verified), so the game itself should run.
+
+Every step needs a Ubisoft account and the device to test; none of it ships until it has been run end to end on a SuiPlay0X1. The EA app (`EAappInstaller.exe EAX_LAUNCH_CLIENT=0 IGNORE_INSTALLED=1`, `legendary launch --origin`) would follow the same shape.
+
 ## The controller outside the launcher
 
 Chrome, Telegram Desktop and Discord don't read a gamepad. Rare already reads the pad itself (gilrs on evdev, also while another window has focus), so the choice was where the mouse and keyboard events come from.

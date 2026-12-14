@@ -144,6 +144,7 @@ pub fn parse_products(v: &Value) -> Vec<Owned> {
                         art_logo: String::new(),
                         platform: platform.into(),
                         cloud: false,
+                        third_party: String::new(),
                     })
                 })
                 .collect()

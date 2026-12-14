@@ -4,7 +4,7 @@
 //! files for them sits in the page's Manage row (manage.rs) and runs the store's own repair.
 
 use crate::act::Act;
-use rare_i18n::tr;
+use rare_i18n::{tr, trf};
 use crate::data::model::Game;
 use crate::features::stores;
 use crate::kit::{self, s, tok, Btn as B, BtnIcon, Ty, Ui, T};
@@ -50,12 +50,28 @@ fn job_buttons(ui: &mut Ui, acts: &mut Acts, g: &Game, primary: bool) -> Option<
 
 /// A game that is not installed: Install (or the download's own buttons). Replaces Play.
 pub fn not_installed(ui: &mut Ui, acts: &mut Acts, g: &Game) -> Vec<El> {
-    // Its size is asked in the background for the Size card and the drive sheet.
-    let _ = stores::size(&g.id);
     if let Some(b) = job_buttons(ui, acts, g, true) {
         return b;
     }
+    // An Epic game another store installs (Ubisoft Connect, EA app): legendary only refuses it, so
+    // there is no Install, only what it needs; `third_party_note` says why.
+    if let Some(other) = stores::third_party(&g.id) {
+        let label = trf!(tr().features_more.stores_needs_store, store = other);
+        return vec![kit::button(ui, B::new(label, acts.game(Act::None, &g.id)).primary().lg().def(true).disabled(true).min_w(10.0).game())];
+    }
+    // Its size is asked in the background for the Size card and the drive sheet.
+    let _ = stores::size(&g.id);
     vec![kit::button(ui, B::new(tr().common.install, acts.game(act("install", &g.id), &g.id)).primary().lg().def(true).hint(tr().common.install).icon(BtnIcon::Lucide("download", 1.1, false)).min_w(10.0).game())]
+}
+
+/// The page's line for an Epic game another store installs: who installs it and that Rare can't yet.
+pub fn third_party_note(ui: &mut Ui, g: &Game) -> Option<El> {
+    if g.installed || !managed(g) {
+        return None;
+    }
+    let other = stores::third_party(&g.id)?;
+    let dot = kit::dot(ui, s().mt(0.45), kit::DotTone::Muted, false);
+    Some(ui.bx(s().row().gap(0.6).max_w(52.0)).child(dot).child(ui.text(trf!(tr().features_more.stores_third_party_note, store = other), T::new(Ty::Small).c(tok::fg(0.8)).wrap())))
 }
 
 /// After Play on an installed game: Update, Sync saves, or the running job's buttons.
@@ -90,7 +106,7 @@ pub fn progress(ui: &mut Ui, g: &Game) -> El {
 
 /// The Size card: the install size before it is installed.
 pub fn size_text(g: &Game) -> Option<String> {
-    if g.installed || !managed(g) {
+    if g.installed || !managed(g) || stores::third_party(&g.id).is_some() {
         return None;
     }
     Some(stores::size(&g.id).map(|s| crate::kit::format::fmt_bytes(s.1)).unwrap_or_else(|| tr().game.checking.into()))

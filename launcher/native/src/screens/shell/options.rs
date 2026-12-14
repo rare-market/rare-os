@@ -70,7 +70,12 @@ pub fn game_options(st: &State, id: &str) -> Option<OptionsSpec> {
     // An Epic or GOG game that is not installed: Install (the drive sheet) instead of Play.
     let install = !g.installed && !running && crate::screens::game::stores::managed(g);
     let mut items = vec![if install {
-        OptionItem { label: tr().common.install.into(), on: None, act: Act::Legacy(format!("stores:install:{id}")) }
+        // An Epic game another store installs: what it needs; A says why there is no Install.
+        let label = match crate::features::stores::third_party(id) {
+            Some(other) => trf!(tr().features_more.stores_needs_store, store = other),
+            None => tr().common.install.into(),
+        };
+        OptionItem { label, on: None, act: Act::Legacy(format!("stores:install:{id}")) }
     } else {
         OptionItem { label: if running { tr().common.resume } else if g.source == "apps" { tr().common.open } else { tr().common.play }.into(), on: None, act: Act::Launch(id.into()) }
     }];

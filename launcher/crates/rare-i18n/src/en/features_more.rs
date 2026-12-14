@@ -501,6 +501,12 @@ strings! {
     stores_err_offline: "No connection. Check Wi-Fi and try again.",
     /// Downloads: an Epic or GOG download stopped for another reason
     stores_err_generic: "It stopped with an error. Try again.",
+    /// Downloads and toasts: an Epic game that another store installs (Ubisoft Connect, EA app); {store} is that store
+    stores_err_third_party: "Rare can't install this game yet. It installs through {store}.",
+    /// Game page button in place of Install for such a game (not pressable); {store} like "Ubisoft Connect"
+    stores_needs_store: "Needs {store}",
+    /// Game page line under the buttons for such a game; {store} like "Ubisoft Connect"
+    stores_third_party_note: "Epic sells this game, but {store} installs and runs it. Rare can't install {store} games yet.",
     /// Toast after queueing an install; {title} is the game's name
     stores_in_downloads: "{title} is in your downloads",
     /// Toast when a cloud sync starts; {title} is the game's name

@@ -106,7 +106,11 @@ pub fn get(id: &str) -> Option<Job> {
 
 /// Queues it (a job already queued for the game is replaced unless it runs). Starts the worker.
 pub fn add(id: &str, title: &str, kind: Kind) -> Result<(), String> {
-    let (store, _) = Store::of(id).ok_or("Not an Epic or GOG game")?;
+    let (store, sid) = Store::of(id).ok_or("Not an Epic or GOG game")?;
+    // Epic sells it, another store installs it: legendary would only say so (and exit 0).
+    if let Some(other) = (store == Store::Epic).then(|| crate::epic::third_party(sid)).flatten() {
+        return Err(third_party_error(&other));
+    }
     let tool = if store == Store::Epic { LEGENDARY } else { GOGDL };
     if !tools::have(tool) {
         return Err(format!("{tool} is missing. Update Rare and try again."));
@@ -379,6 +383,10 @@ fn run(job: &Job) -> Result<(), String> {
             if job.kind == Kind::Setup {
                 return prep(&job.id);
             }
+            // `add` refuses these; a job restored from before, or Try again, gets here too.
+            if let Some(other) = crate::epic::third_party(sid) {
+                return Err(third_party_error(&other));
+            }
             if let Kind::Install { base } = &job.kind {
                 let _ = std::fs::create_dir_all(base);
                 if let Some((_, disk)) = crate::epic::size(sid) {
@@ -393,9 +401,7 @@ fn run(job: &Job) -> Result<(), String> {
                 args.extend(more);
                 out = tools::run_with(LEGENDARY, &args, &[], None, &mut started, &mut line)?;
             }
-            if !out.ok {
-                return Err(friendly(&out.error()));
-            }
+            epic_result(&job.kind, &out, crate::epic::install_dir(sid).is_some()).inspect_err(|e| log::warn!("store job {sid}: {e}"))?;
             // A fresh install gets its prefix and Proton now, so its first start is a normal one.
             // If this fails it runs again before the first start, which says why.
             if matches!(job.kind, Kind::Install { .. }) {
@@ -420,9 +426,7 @@ fn run(job: &Job) -> Result<(), String> {
                 }
             }
             let out = tools::run_with(GOGDL, &args, &[], None, &mut started, &mut line)?;
-            if !out.ok {
-                return Err(friendly(&out.error()));
-            }
+            gog_result(&out, &dir).inspect_err(|e| log::warn!("store job gog:{sid}: {e}"))?;
             crate::gog::finish(sid, &dir, size);
             // A fresh install gets its runtimes now, so its first start is a normal one. If this
             // fails it runs again before the first start.
@@ -434,6 +438,54 @@ fn run(job: &Job) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// What an Epic install, update or repair came to. Not the exit code alone: legendary 0.21.1 exits
+/// 0 when it refuses a game another store installs (SKULL AND BONES, Ubisoft Connect: "Download
+/// completed" after 6 s with nothing installed, and a Wine prefix made for nothing), when another
+/// legendary holds its install lock, or when the download broke off. So the output is read for
+/// those, and the game must be in legendary's installed.json (`installed`) afterwards.
+fn epic_result(kind: &Kind, out: &tools::Out, installed: bool) -> Result<(), String> {
+    match crate::epic::refusal(&out.log) {
+        Some(crate::epic::Refusal::ThirdParty(store)) => return Err(third_party_error(&store)),
+        // With legendary's last error after it: "Installation failed after 12 s" says less than the
+        // exception under it ("No space left on device").
+        Some(crate::epic::Refusal::Other(line)) => return Err(friendly(&format!("{line} {}", out.error()))),
+        None => {}
+    }
+    if !out.ok {
+        return Err(friendly(&out.error()));
+    }
+    if matches!(kind, Kind::Install { .. } | Kind::Update | Kind::Repair) && !installed {
+        log::warn!("store job: legendary ended without the game in its installed list");
+        return Err(ERR_GENERIC.into());
+    }
+    Ok(())
+}
+
+/// What a GOG install, update or repair came to. gogdl 1.3.1 exits 0 when its file writer fails
+/// ("CRITICAL: Task writer failed": the run stops part way and the manifest is not written) and when
+/// it can't fetch a Linux game's data ("Could not fetch game data"); Rare then recorded the game as
+/// installed. So those lines fail the job, and the game's folder must hold its files afterwards.
+fn gog_result(out: &tools::Out, dir: &std::path::Path) -> Result<(), String> {
+    if let Some(l) = out.log.iter().find(|l| l.contains("CRITICAL:") || l.contains("Could not fetch game data")) {
+        return Err(friendly(&tools::clean(l)));
+    }
+    if !out.ok {
+        // Its disk check prints to stdout and exits 2.
+        let e = if out.stdout.contains("Not enough disk space") { "Not enough disk space".to_string() } else { out.error() };
+        return Err(friendly(&e));
+    }
+    if !has_files(dir) {
+        log::warn!("store job: gogdl ended with nothing in {}", dir.display());
+        return Err(ERR_GENERIC.into());
+    }
+    Ok(())
+}
+
+/// A game folder with something in it besides gogdl's own resume and manifest files.
+fn has_files(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).map(|rd| rd.flatten().any(|e| !e.file_name().to_string_lossy().starts_with(".gogdl"))).unwrap_or(false)
 }
 
 /// Set by `show`: a screenshot fixture is on screen, so nothing is written to disk.
@@ -612,6 +664,19 @@ pub const ERR_SPACE: &str = "Not enough space on that drive.";
 pub const ERR_SIGN_IN: &str = "Sign in again in Settings > Accounts.";
 pub const ERR_OFFLINE: &str = "No connection. Check Wi-Fi and try again.";
 pub const ERR_GENERIC: &str = "It stopped with an error. Try again.";
+/// A game Epic sells that another store installs: this, the store's name (epic::store_name) and a
+/// full stop. `third_party_of` reads the name back for the launcher's own words.
+pub const ERR_THIRD_PARTY: &str = "Rare can't install this game yet. It installs through ";
+
+/// The error for a game `store` installs instead of Epic ("UbisoftConnect", as Epic writes it).
+pub fn third_party_error(store: &str) -> String {
+    format!("{ERR_THIRD_PARTY}{}.", crate::epic::store_name(store))
+}
+
+/// The store's name in a `third_party_error`.
+pub fn third_party_of(e: &str) -> Option<&str> {
+    e.strip_prefix(ERR_THIRD_PARTY)?.strip_suffix('.')
+}
 
 #[cfg(test)]
 mod tests {
@@ -670,6 +735,80 @@ mod tests {
         let me = std::process::id();
         assert_eq!(pgid(me), Some(unsafe { libc::getpgid(0) } as u32));
         assert_eq!(pgid(u32::MAX), None);
+    }
+
+    fn out(ok: bool, log: &[&str]) -> tools::Out {
+        tools::Out { ok, stdout: String::new(), log: log.iter().map(|s| s.to_string()).collect() }
+    }
+
+    #[test]
+    fn an_epic_game_another_store_installs_fails_the_job() {
+        // legendary 0.21.1, SKULL AND BONES on a SuiPlay0X1 (Rare OS 0.1.6): exit 0, nothing installed.
+        let skull = out(true, &["[cli] INFO: Logging in...", "[cli] ERROR: The selected title has to be installed via a third-party store: UbisoftConnect"]);
+        let install = Kind::Install { base: "/g/Epic".into() };
+        let e = epic_result(&install, &skull, false).unwrap_err();
+        assert_eq!(e, "Rare can't install this game yet. It installs through Ubisoft Connect.");
+        assert_eq!(third_party_of(&e), Some("Ubisoft Connect"));
+        assert_eq!(third_party_error("The EA App"), format!("{ERR_THIRD_PARTY}EA app."));
+        assert_eq!(third_party_of(ERR_GENERIC), None);
+        // Whatever installed.json says, the refusal wins.
+        assert!(epic_result(&install, &skull, true).is_err());
+    }
+
+    #[test]
+    fn an_epic_job_must_leave_the_game_installed() {
+        let install = Kind::Install { base: "/g/Epic".into() };
+        let done = out(true, &["[DLManager] INFO: All done! Download manager quitting...", "[cli] INFO: Finished installation process in 812.20 seconds."]);
+        assert_eq!(epic_result(&install, &done, true), Ok(()));
+        // Exit 0 and no error line, but nothing in installed.json: not a finished install.
+        assert_eq!(epic_result(&install, &done, false), Err(ERR_GENERIC.into()));
+        assert_eq!(epic_result(&Kind::Update, &done, false), Err(ERR_GENERIC.into()));
+        // Another legendary held the lock (exit 0).
+        let lock = out(true, &["[cli] CRITICAL: Failed to acquire installed data lock, only one instance of Legendary may install/import/move applications at a time."]);
+        assert_eq!(epic_result(&Kind::Repair, &lock, true), Err(ERR_GENERIC.into()));
+        // The download broke off (exit 0); the exception under the line says why.
+        let full = out(true, &["[cli] INFO: Installation failed after 40.12 seconds.", "[cli] WARNING: The following exception occurred while waiting for the downloader to finish: OSError(28, 'No space left on device'). Try restarting the process"]);
+        assert_eq!(epic_result(&Kind::Update, &full, true), Err(ERR_SPACE.into()));
+        // A failed exit is still a failure.
+        assert_eq!(epic_result(&install, &out(false, &["[cli] ERROR: Login failed! Cannot continue with download process."]), false), Err(ERR_SIGN_IN.into()));
+    }
+
+    #[test]
+    fn a_game_another_store_installs_is_never_queued() {
+        // legendary's metadata file for the game, as `legendary list` leaves it.
+        let cfg = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cfg.path().join("metadata")).unwrap();
+        let meta = r#"{"app_name":"f9b5d1f1a85e4a63acd3a4471cafed29","app_title":"SKULL AND BONES","metadata":{"customAttributes":{"ThirdPartyManagedProvider":{"type":"STRING","value":"UbisoftConnect"},"partnerLinkType":{"type":"STRING","value":"ubisoft"}}}}"#;
+        std::fs::write(cfg.path().join("metadata/f9b5d1f1a85e4a63acd3a4471cafed29.json"), meta).unwrap();
+        std::fs::write(cfg.path().join("metadata/Fortnite.json"), r#"{"app_name":"Fortnite","metadata":{"customAttributes":{}}}"#).unwrap();
+        // Only this test sets it (rare-stores' other tests never read legendary's folder).
+        std::env::set_var("LEGENDARY_CONFIG_PATH", cfg.path());
+        assert_eq!(crate::epic::third_party("f9b5d1f1a85e4a63acd3a4471cafed29").as_deref(), Some("UbisoftConnect"));
+        assert_eq!(crate::epic::third_party("Fortnite"), None);
+        let r = add("epic:f9b5d1f1a85e4a63acd3a4471cafed29", "SKULL AND BONES", Kind::Install { base: "/g/Epic".into() });
+        std::env::remove_var("LEGENDARY_CONFIG_PATH");
+        assert_eq!(r, Err("Rare can't install this game yet. It installs through Ubisoft Connect.".into()));
+        assert!(get("epic:f9b5d1f1a85e4a63acd3a4471cafed29").is_none());
+    }
+
+    #[test]
+    fn a_gog_job_must_leave_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let done = out(true, &["[DOWNLOAD] INFO: Download complete"]);
+        // gogdl's own files alone are not an install.
+        std::fs::write(dir.path().join(".gogdl-resume"), "x").unwrap();
+        assert_eq!(gog_result(&done, dir.path()), Err(ERR_GENERIC.into()));
+        assert_eq!(gog_result(&done, &dir.path().join("missing")), Err(ERR_GENERIC.into()));
+        std::fs::write(dir.path().join("goggame-1207658924.info"), "{}").unwrap();
+        assert_eq!(gog_result(&done, dir.path()), Ok(()));
+        // gogdl 1.3.1 exits 0 after its writer fails, or when a Linux game's data can't be fetched.
+        let writer = out(true, &["[TASK_EXEC] CRITICAL: Task writer failed"]);
+        assert_eq!(gog_result(&writer, dir.path()), Err(ERR_GENERIC.into()));
+        let linux = out(true, &["[LINUX] ERROR: Could not fetch game data. Check your connection or auth."]);
+        assert!(gog_result(&linux, dir.path()).is_err());
+        // Its disk check prints to stdout and exits 2.
+        let space = tools::Out { ok: false, stdout: "Unable to proceed, Not enough disk space\n".into(), log: vec![] };
+        assert_eq!(gog_result(&space, dir.path()), Err(ERR_SPACE.into()));
     }
 
     #[test]

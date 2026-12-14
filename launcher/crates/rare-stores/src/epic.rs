@@ -125,6 +125,7 @@ pub fn parse_list(json: &str) -> Vec<Owned> {
             let title = g.get("app_title").and_then(Value::as_str).unwrap_or(&app).to_string();
             let cloud = meta.pointer("/customAttributes/CloudSaveFolder/value").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
             let tall = image(&meta, "DieselGameBoxTall");
+            let third_party = third_party_in(&meta).unwrap_or_default();
             Some(Owned {
                 app_name: app,
                 title,
@@ -133,6 +134,7 @@ pub fn parse_list(json: &str) -> Vec<Owned> {
                 art_logo: image(&meta, "DieselGameBoxLogo"),
                 platform: "windows".into(),
                 cloud,
+                third_party,
             })
         })
         .collect()
@@ -199,6 +201,65 @@ pub fn has_cloud_saves(app: &str) -> bool {
         return m.pointer("/metadata/customAttributes/CloudSaveFolder/value").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
     }
     crate::load_owned(Store::Epic).iter().any(|o| o.app_name == app && o.cloud)
+}
+
+/// The store that installs a game Epic sells but does not download itself, as Epic writes it
+/// ("UbisoftConnect", "Origin", "The EA App"): legendary's `third_party_store`, the metadata's
+/// customAttributes ThirdPartyManagedApp, else ThirdPartyManagedProvider. None for an Epic game.
+pub fn third_party_in(meta: &Value) -> Option<String> {
+    attribute(meta, "ThirdPartyManagedApp").or_else(|| attribute(meta, "ThirdPartyManagedProvider"))
+}
+
+/// The partner account the game is redeemed on (customAttributes partnerLinkType: "ubisoft" for the
+/// games `legendary activate --uplay` adds to a linked Ubisoft account).
+pub fn partner_link_in(meta: &Value) -> Option<String> {
+    attribute(meta, "partnerLinkType")
+}
+
+fn attribute(meta: &Value, key: &str) -> Option<String> {
+    meta.pointer(&format!("/customAttributes/{key}/value")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from)
+}
+
+/// The store that installs this game instead of Epic (`third_party_in`), from legendary's metadata
+/// for it, else the owned list.
+pub fn third_party(app: &str) -> Option<String> {
+    if let Some(m) = read_json(&config_dir().join("metadata").join(format!("{app}.json"))) {
+        return m.get("metadata").and_then(third_party_in);
+    }
+    crate::load_owned(Store::Epic).into_iter().find(|o| o.app_name == app).map(|o| o.third_party).filter(|s| !s.is_empty())
+}
+
+/// A third-party store by the name players know it by: "Ubisoft Connect", "EA app", else as Epic
+/// wrote it.
+pub fn store_name(raw: &str) -> String {
+    let key: String = raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    match key.as_str() {
+        "ubisoftconnect" | "ubisoft" | "uplay" => "Ubisoft Connect".into(),
+        "origin" | "theeaapp" | "eaapp" | "ea" => "EA app".into(),
+        _ => raw.trim().to_string(),
+    }
+}
+
+/// Why an install, update or repair did nothing although legendary may have exited 0. legendary
+/// 0.21.1 (cli.py install_game) ends these with exit code 0: a game another store installs, another
+/// legendary holding the install lock, a download that broke off part way, a repair of a game it
+/// doesn't have.
+#[derive(Debug, PartialEq)]
+pub enum Refusal {
+    /// The store's name as Epic wrote it ("UbisoftConnect").
+    ThirdParty(String),
+    /// legendary's line, cleaned.
+    Other(String),
+}
+
+/// The refusal in legendary's output lines, if there is one.
+pub fn refusal(lines: &[String]) -> Option<Refusal> {
+    const THIRD_PARTY: &str = "has to be installed via a third-party store:";
+    const OTHER: [&str; 5] = ["Failed to acquire installed data lock", "Installation failed after", "exception occurred while waiting for the downloader", "is not installed!", "To repair a game with a missing manifest"];
+    if let Some(store) = lines.iter().find_map(|l| l.split_once(THIRD_PARTY).map(|(_, s)| s.trim().to_string())) {
+        return Some(Refusal::ThirdParty(store));
+    }
+    lines.iter().find(|l| l.contains("CRITICAL:") || OTHER.iter().any(|k| l.contains(k))).map(|l| Refusal::Other(tools::clean(l)))
 }
 
 /// The arguments for an install, update or repair job.
@@ -295,6 +356,54 @@ mod tests {
         let l = super::parse_list(json);
         assert_eq!(l.len(), 1);
         assert_eq!((l[0].art_square.as_str(), l[0].art_cover.as_str(), l[0].cloud), ("https://e/t.jpg", "https://e/w.jpg", true));
+    }
+
+    /// SKULL AND BONES as `legendary list --json` lists it (legendary 0.21.1, metadata trimmed).
+    const SKULL: &str = r#"[{"app_name":"f9b5d1f1a85e4a63acd3a4471cafed29","app_title":"SKULL AND BONES","metadata":{"keyImages":[{"type":"DieselGameBoxTall","url":"https://e/s.jpg"}],"customAttributes":{"ThirdPartyManagedProvider":{"type":"STRING","value":"UbisoftConnect"},"partnerLinkType":{"type":"STRING","value":"ubisoft"},"partnerLinkId":{"type":"STRING","value":"x"}}}}]"#;
+
+    #[test]
+    fn a_game_another_store_installs_is_known() {
+        let l = super::parse_list(SKULL);
+        assert_eq!(l[0].third_party, "UbisoftConnect");
+        let meta: serde_json::Value = serde_json::from_str::<serde_json::Value>(SKULL).unwrap()[0]["metadata"].clone();
+        assert_eq!(super::third_party_in(&meta).as_deref(), Some("UbisoftConnect"));
+        assert_eq!(super::partner_link_in(&meta).as_deref(), Some("ubisoft"));
+        // ThirdPartyManagedApp comes first (legendary's `or`); empty values count as none.
+        let both = serde_json::json!({"customAttributes":{"ThirdPartyManagedApp":{"value":"The EA App"},"ThirdPartyManagedProvider":{"value":"Origin"}}});
+        assert_eq!(super::third_party_in(&both).as_deref(), Some("The EA App"));
+        let empty = serde_json::json!({"customAttributes":{"ThirdPartyManagedApp":{"value":""},"ThirdPartyManagedProvider":{"value":" "}}});
+        assert_eq!(super::third_party_in(&empty), None);
+        // A normal Epic game.
+        let fort = super::parse_list(r#"[{"app_name":"Fortnite","app_title":"Fortnite","metadata":{"customAttributes":{"CloudSaveFolder":{"value":"x"}}}}]"#);
+        assert_eq!(fort[0].third_party, "");
+        assert_eq!(super::partner_link_in(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn third_party_stores_have_their_own_names() {
+        assert_eq!(super::store_name("UbisoftConnect"), "Ubisoft Connect");
+        assert_eq!(super::store_name("Origin"), "EA app");
+        assert_eq!(super::store_name("The EA App"), "EA app");
+        assert_eq!(super::store_name("Some Launcher "), "Some Launcher");
+    }
+
+    #[test]
+    fn refusals_that_exit_zero_are_found() {
+        use super::Refusal;
+        let lines = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // `legendary -y install f9b5d1f1a85e4a63acd3a4471cafed29 ...` on a SuiPlay0X1 (Rare OS 0.1.6): exit 0.
+        let skull = lines(&["[cli] INFO: Logging in...", "[Core] INFO: Trying to re-use existing login session...", "[cli] ERROR: The selected title has to be installed via a third-party store: UbisoftConnect"]);
+        assert_eq!(super::refusal(&skull), Some(Refusal::ThirdParty("UbisoftConnect".into())));
+        let origin = lines(&["[cli] ERROR: The selected title has to be installed via a third-party store: Origin", "[cli] INFO: For Origin games use \"legendary launch --origin x\" to activate and/or run the game."]);
+        assert_eq!(super::refusal(&origin), Some(Refusal::ThirdParty("Origin".into())));
+        let lock = lines(&["[cli] CRITICAL: Failed to acquire installed data lock, only one instance of Legendary may install/import/move applications at a time."]);
+        assert!(matches!(super::refusal(&lock), Some(Refusal::Other(l)) if l.starts_with("Failed to acquire installed data lock")));
+        let broke = lines(&["[cli] INFO: Installation failed after 12.30 seconds.", "[cli] WARNING: The following exception occurred while waiting for the downloader to finish: OSError(28, 'No space left on device')."]);
+        assert_eq!(super::refusal(&broke), Some(Refusal::Other("Installation failed after 12.30 seconds.".into())));
+        assert!(super::refusal(&lines(&["[cli] ERROR: Game \"X\" (x) is not installed!"])).is_some());
+        // A finished install says none of these.
+        let done = lines(&["[DLManager] INFO: All done! Download manager quitting...", "[cli] INFO: Finished installation process in 812.20 seconds."]);
+        assert_eq!(super::refusal(&done), None);
     }
 
     #[test]

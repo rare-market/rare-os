@@ -297,6 +297,8 @@ impl Page for GameDetail {
             let dot = kit::dot(ui, s().mt(0.45), if bad { DotTone::Attention } else { DotTone::Muted }, false);
             info.push(ui.bx(s().row().gap(0.6).max_w(52.0)).child(dot).child(ui.text(text, T::new(Ty::Small).c(tok::fg(0.8)).wrap())));
         }
+        // An Epic game another store installs: which one, in place of an Install that can't work.
+        info.extend(stores::third_party_note(ui, g));
         // A cloud game: what playing it needs, in plain words (a subscription, the game in a store).
         let cloud = g.source == "cloud";
         if let Some(plan) = crate::screens::apps::catalog::cloud_app(&g.id).and_then(|a| a.plan.as_deref()) {

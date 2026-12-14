@@ -46,6 +46,8 @@ struct Known {
     sizes: HashMap<String, Option<(u64, u64)>>,
     /// Has cloud saves (asked once per game page).
     cloud: HashMap<String, bool>,
+    /// Epic games another store installs: that store's name ("Ubisoft Connect"), None for the rest.
+    third_party: HashMap<String, Option<String>>,
 }
 
 fn known() -> &'static Mutex<Known> {
@@ -81,7 +83,7 @@ pub fn boot() {
                     super::bus::note(line, false);
                 }
             }
-            Err(e) => super::bus::note(format!("{}: {e}", job.title), true),
+            Err(e) => super::bus::note(format!("{}: {}", job.title, err_text(e)), true),
         }
         library_changed();
     }));
@@ -144,6 +146,8 @@ fn refresh_all() {
         }
     }
     if changed {
+        // The owned list is new: a game's third-party store is read again.
+        known().lock().unwrap().third_party.clear();
         library_changed();
     }
     bump();
@@ -173,6 +177,15 @@ pub fn size(id: &str) -> Option<(u64, u64)> {
         }
     });
     None
+}
+
+/// The store that installs an Epic game instead of Epic, by its own name ("Ubisoft Connect",
+/// "EA app"): rare-stores reads legendary's metadata for the game, once per game. None for a game
+/// Epic installs and for GOG.
+pub fn third_party(id: &str) -> Option<String> {
+    let Some((Store::Epic, app)) = Store::of(id) else { return None };
+    let mut k = known().lock().unwrap();
+    k.third_party.entry(id.to_string()).or_insert_with(|| rare_stores::epic::third_party(app).map(|s| rare_stores::epic::store_name(&s))).clone()
 }
 
 /// Whether an installed game has cloud saves (asked in the background the first time).
@@ -344,13 +357,7 @@ pub fn status_text(j: &Job) -> String {
     match &j.phase {
         Phase::Queued => t.features.dl_queued.into(),
         Phase::Paused => t.features.dl_paused.into(),
-        Phase::Failed(e) => match e.as_str() {
-            jobs::ERR_SPACE => t.features_more.stores_err_space.into(),
-            jobs::ERR_SIGN_IN => t.features_more.stores_err_sign_in.into(),
-            jobs::ERR_OFFLINE => t.features_more.stores_err_offline.into(),
-            jobs::ERR_GENERIC => t.features_more.stores_err_generic.into(),
-            _ => e.clone(),
-        },
+        Phase::Failed(e) => err_text(e),
         Phase::Running if j.setup => t.game.setting_up.into(),
         Phase::Running if j.verifying => t.features_more.verify_checking.into(),
         Phase::Running => match j.kind {
@@ -363,9 +370,33 @@ pub fn status_text(j: &Job) -> String {
     }
 }
 
+/// A rare-stores error in the UI language: the failures it words itself (`jobs::friendly`, the
+/// third-party refusal) are translated; any other text, from the tool, stays as it came.
+pub fn err_text(e: &str) -> String {
+    err_text_in(tr(), e)
+}
+
+fn err_text_in(t: &rare_i18n::Strings, e: &str) -> String {
+    if let Some(store) = jobs::third_party_of(e) {
+        return trf!(t.features_more.stores_err_third_party, store = store);
+    }
+    match e {
+        jobs::ERR_SPACE => t.features_more.stores_err_space.into(),
+        jobs::ERR_SIGN_IN => t.features_more.stores_err_sign_in.into(),
+        jobs::ERR_OFFLINE => t.features_more.stores_err_offline.into(),
+        jobs::ERR_GENERIC => t.features_more.stores_err_generic.into(),
+        _ => e.to_string(),
+    }
+}
+
 /// The drive sheet for an install: every drive Settings > Storage lists, with its free space.
-fn install_sheet(st: &mut State, id: &str) {
+fn install_sheet(st: &mut State, id: &str, now: f64) {
     let Some((store, _)) = Store::of(id) else { return };
+    // The game page offers no Install for these; a stale action says why instead of a drive list.
+    if let Some(other) = third_party(id) {
+        st.toast(trf!(tr().features_more.stores_err_third_party, store = other), Tone::Error, now);
+        return;
+    }
     let title = st.game(id).map(|g| g.title.clone()).unwrap_or_default();
     let need = size(id).map(|s| s.1);
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default();
@@ -415,21 +446,21 @@ pub fn act(st: &mut State, a: &str, now: f64) -> bool {
                 library_changed();
             });
         }
-        "install" => install_sheet(st, arg),
+        "install" => install_sheet(st, arg, now),
         "menu" => row_sheet(st, arg),
         "install-to" => {
             let Some((id, dir)) = arg.split_once('|') else { return true };
             let t = title(st, id);
             match jobs::add(id, &t, Kind::Install { base: dir.into() }) {
                 Ok(()) => st.toast(trf!(tr().features_more.stores_in_downloads, title = t), Tone::Info, now),
-                Err(e) => st.toast(e, Tone::Error, now),
+                Err(e) => st.toast(err_text(&e), Tone::Error, now),
             }
         }
         "update" | "verify" => {
             let t = title(st, arg);
             let kind = if verb == "update" { Kind::Update } else { Kind::Repair };
             if let Err(e) = jobs::add(arg, &t, kind) {
-                st.toast(e, Tone::Error, now);
+                st.toast(err_text(&e), Tone::Error, now);
             }
         }
         "pause" => jobs::pause(arg),
@@ -519,4 +550,30 @@ pub fn menu_line() -> Option<String> {
 pub fn on_installed(st: &mut State, payload: &serde_json::Value) {
     let title = payload.get("title").and_then(|t| t.as_str()).unwrap_or(tr().features_more.stores_a_game);
     st.feat.downloads.notices.push(rare_notify::LocalNotice::new(rare_notify::types::NoticeKind::DownloadDone, trf!(tr().features_more.stores_finished_downloading, title = title), rare_notify::types::NoticeAction::Downloads));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rare_i18n::{tr_in, Lang};
+
+    #[test]
+    fn store_errors_read_in_every_language() {
+        // legendary's refusal of SKULL AND BONES (exit 0), as rare-stores words it.
+        let skull = jobs::third_party_error("UbisoftConnect");
+        assert_eq!(err_text_in(tr_in(Lang::En), &skull), "Rare can't install this game yet. It installs through Ubisoft Connect.");
+        for l in Lang::ALL {
+            let t = tr_in(l);
+            let e = err_text_in(t, &skull);
+            assert!(e.contains("Ubisoft Connect") && !e.contains("{store}"), "{l:?}: {e}");
+            assert!(l == Lang::En || e != skull, "{l:?} is not translated");
+            assert_eq!(err_text_in(t, jobs::ERR_SPACE), t.features_more.stores_err_space);
+            assert_eq!(err_text_in(t, jobs::ERR_SIGN_IN), t.features_more.stores_err_sign_in);
+            assert_eq!(err_text_in(t, jobs::ERR_OFFLINE), t.features_more.stores_err_offline);
+            assert_eq!(err_text_in(t, jobs::ERR_GENERIC), t.features_more.stores_err_generic);
+            assert_eq!(err_text_in(t, &jobs::third_party_error("The EA App")), trf!(t.features_more.stores_err_third_party, store = "EA app"));
+        }
+        // A tool's own words stay as they came.
+        assert_eq!(err_text_in(tr_in(Lang::Ja), "umu-run is missing. Update Rare and try again."), "umu-run is missing. Update Rare and try again.");
+    }
 }

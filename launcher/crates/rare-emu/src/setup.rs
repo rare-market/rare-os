@@ -392,7 +392,13 @@ pub fn run(ctx: &Ctx, only: Option<&[&str]>) -> Result<(), String> {
     let want = |e: &Emulator| only.map_or(true, |o| o.contains(&e.id));
     emit(ctx, "folders", "", "Folders", None, false, None);
     for (i, r) in roots.iter().enumerate() {
-        make_folders(r, i == 0).map_err(|e| format!("Couldn't make the folders in {}: {e}", r.base.display()))?;
+        if let Err(e) = make_folders(r, i == 0) {
+            // "done" with the error, as at the end: without it the setup screen waits on Folders
+            // for ever and a new setup can't start (a read-only or full SD card).
+            let e = format!("Couldn't make the folders in {}: {e}", r.base.display());
+            emit(ctx, "done", "", "", None, true, Some(e.clone()));
+            return Err(e);
+        }
     }
     let mut failed: Vec<String> = Vec::new();
     let flatpak = which("flatpak");
