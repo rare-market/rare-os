@@ -51,8 +51,10 @@ KEY=""
 INPUT=tty
 if command -v python3 >/dev/null 2>&1 && [[ -r "$HERE/input.py" ]]; then
     exec 3< <(exec python3 -I "$HERE/input.py" --hold "$HOLD" 2>>"$LOG")
-    INPUT=py
+    INPUT_PID=$! INPUT=py
 fi
+# The reader holds every /dev/input device open: it goes when the menu does (also on the way to the erase).
+input_stop() { [[ -n "${INPUT_PID:-}" ]] && kill "$INPUT_PID" 2>/dev/null; INPUT_PID=""; return 0; }
 key() {
     local k
     while :; do
@@ -635,7 +637,7 @@ opt_erase() {
         say "Something on the internal drive is still in use, so the erase screen was not started and nothing was erased. Choose Restart, then try again."
         pause; return
     fi
-    exec 3<&- 2>/dev/null
+    input_stop; exec 3<&- 2>/dev/null
     exit 42
 }
 
@@ -645,7 +647,7 @@ power_off() { umount_all; log "power off"; systemctl poweroff 2>/dev/null || pow
 restart() { umount_all; log "restart"; systemctl reboot 2>/dev/null || reboot; sleep 3600; }
 
 trap 'umount_all; exit 1' TERM HUP
-trap 'umount_all' EXIT
+trap 'umount_all; input_stop' EXIT
 # Secure Boot state (and mokutil) need efivarfs
 [[ -d /sys/firmware/efi/efivars ]] && ! mountpoint -q /sys/firmware/efi/efivars && mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null
 stick_disk
@@ -654,16 +656,23 @@ power_refresh
 
 LABELS=("Check this device" "Start the previous version" "Cancel a stuck update" "Repair the boot loader" \
         "Switch to Rare OS and keep my files" "Save a report" "Erase and install Rare OS" "Restart" "Turn off")
+# The stick's tools do not change while the menu runs: checked once, not on every redraw (each check starts
+# ostree or rpm-ostree, several per button press on the main menu).
+HAVE_OSTREE=0 HAVE_SETDEFAULT=0
+command -v ostree >/dev/null 2>&1 && HAVE_OSTREE=1
+(( HAVE_OSTREE )) && ostree admin set-default --help >/dev/null 2>&1 && HAVE_SETDEFAULT=1
+PAYLOAD_WHY="$(payload_state)"
 # why option N (1-based) is off, or nothing
 disabled_why() {
     case "$1" in
         2|3|4|5)
             (( SYS_OK )) || { echo "$SYS_WHY"; return; }
-            command -v ostree >/dev/null 2>&1 || { echo "This stick has no ostree tool."; return; } ;;&
-        2) command -v ostree >/dev/null && ostree admin set-default --help >/dev/null 2>&1 || echo "This stick's ostree has no set-default." ;;
+            (( HAVE_OSTREE )) || { echo "This stick has no ostree tool."; return; } ;;&
+        2) (( HAVE_SETDEFAULT )) || echo "This stick's ostree has no set-default." ;;
         4) [[ -n "$ESPDEV" ]] || echo "No EFI system partition on the internal drive." ;;
-        5) payload_state ;;
+        5) [[ -n "$PAYLOAD_WHY" ]] && echo "$PAYLOAD_WHY" ;;
     esac
+    return 0
 }
 sel=0
 while :; do
