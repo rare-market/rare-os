@@ -7,14 +7,14 @@ mode that erases nothing unless you pick that option: see [RESCUE.md](RESCUE.md)
 
 | | Switch in place | USB installer | From the image builder (developers) |
 |---|---|---|---|
-| For | SuiPlay0X1 on GameOS, Bazzite, Fedora Atomic | Any x86_64 handheld or PC, any OS | Testing on a Linux build machine or in CI |
+| For | SuiPlay0X1 on GameOS, Bazzite, Fedora Atomic | Any x86_64 handheld or PC, any OS | Testing on a Linux PC or in CI |
 | Needs | Wi-Fi and one command | A USB-C stick of 16 GB or more | Linux with podman |
 | Your files and games | Kept | Erased (whole internal drive) | n/a |
 | Undo | `sudo rare-undo`, or the boot menu | Reinstall the old OS from its own installer | n/a |
 
-> Status: the switch path is tested in virtual machines (CI and the build machine, see the end of this
-> page), including one with Secure Boot on and a GameOS-like setup, and Rare OS runs on a
-> SuiPlay0X1 (switched from Bazzite, not from GameOS). The switch from a stock GameOS
+> Status: the switch path is tested in virtual machines (see the end of this page), including
+> one with Secure Boot on and a GameOS-like setup, and Rare OS runs on a SuiPlay0X1 (switched
+> from Bazzite, not from GameOS). The switch from a stock GameOS
 > unit has not been run on real hardware yet. The USB installer is tested in virtual machines (the
 > ISO on a USB stick, an NVMe drive, a Windows disk, Secure Boot), not yet on a SuiPlay.
 
@@ -68,12 +68,6 @@ The QR code below opens the same instructions on a phone:
 
 ![QR code for rare.market/os](get-rare-os-qr.png)
 
-Where this comes from: the Remote Access setting, the `playtron` / `playtron` login with
-`sudo` and the `Ctrl` + `Alt` + `F3` console are in the README of Playtron's open-source
-[gameos](https://github.com/playtron-os/gameos) repository; its `Taskfile.yml` installs builds
-on GameOS devices over SSH with the same `bootc switch` this command uses, and its
-`hwctl ssh enable` (behind Remote Access) is `systemctl enable --now sshd`.
-
 ### Secure Boot
 
 Secure Boot is a firmware setting that only starts software signed by keys the device
@@ -101,8 +95,7 @@ makers), not by Fedora or Microsoft.
 - **No USB-C keyboard?** Turn Secure Boot off instead, then run the command. On AYANEO-made
   handhelds (the SuiPlay0X1 is one) Playtron's guide opens the firmware settings by holding
   **Volume Up + LC (left) + Power**, then **Security > Secure Boot > Disabled**, **Save & Exit**.
-  This button combination is from Playtron's AYANEO instructions and has not been tried on a
-  SuiPlay.
+  This button combination has not been tried on a SuiPlay yet.
 
 The key is in Rare OS at `/etc/pki/akmods/certs/akmods-ublue.der` (also published as
 `secure_boot.der` in the Bazzite repository): "ublue kernel", SHA-256
@@ -110,13 +103,6 @@ The key is in Rare OS at `/etc/pki/akmods/certs/akmods-ublue.der` (also publishe
 (that recipe's password is `universalblue`). With Secure Boot on, the SuiPlay fan driver Rare OS
 builds itself is unsigned and may be refused; the fan then stays on the
 firmware's own curve.
-
-Tested in a VM on the build machine (`image/vm/test.sh secureboot`, Rare OS 0.1.0-3a8f2d3, 2026-10-29): OVMF
-with Secure Boot and the Microsoft keys, Fedora's signed boot chain, user `playtron`, the command
-run with `sudo`: it queued the key (taken from the downloaded Rare OS), the blue screen came up
-straight on its menu, the five steps above enrolled it, and Rare OS reached its first-run screen
-with Secure Boot still on; `rare-undo` went back. Picking "Continue boot" instead gave GRUB's
-"bad shim signature" for Rare OS's kernel and its menu with the old system, as described.
 
 ### On Bazzite or Fedora Atomic
 
@@ -297,8 +283,7 @@ block the mass-storage class), so one of the apps above is needed.
 
 **Rare Rescue** (repair without erasing) is a second entry in the stick's own boot menu, which
 stays hidden for 2 seconds: with a USB-C keyboard plugged in, tap `Esc` as the stick starts, then
-pick **Rare Rescue**. The stick brings the built-in pad's driver for that menu (not yet confirmed on a
-SuiPlay). See [RESCUE.md](RESCUE.md).
+pick **Rare Rescue**. See [RESCUE.md](RESCUE.md).
 
 The installer erases the whole internal drive. Games and files on it are gone; games on an SD
 card are kept and Rare Launcher picks them up. It only ever picks the internal drive: an NVMe
@@ -324,9 +309,6 @@ Arrow keys and Enter on a USB-C keyboard (in the other port) always work in the 
 keyboard, AYANEO handhelds are reported to move with the AYANEO button and pick with Volume Up;
 this is not confirmed on a SuiPlay. Whether a SuiPlay starts from the stick by itself when its
 internal drive holds no system is not known yet, so use the menu.
-
-Sources: AYANEO's guides for the 2S (ayaneo.com/article/779) and AYANEO 2 (ayaneo.com/article/245),
-Playtron's install page (playtron.one/playtron-os).
 
 ### Undo
 
@@ -369,6 +351,3 @@ Image builds run on any x86_64 Linux machine with podman (KVM makes the VM tests
 CI: the "Rare OS image" workflow runs only when started by hand (Actions tab, "Run workflow")
 or for a release tag `v*`, never on ordinary pushes. It builds the image, runs both VM tests
 and uploads screenshots and logs. Option: publish. The installer ISO has its own workflow, "Rare OS installer".
-
----
-
