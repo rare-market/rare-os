@@ -17,6 +17,9 @@
 #   image/vm/test.sh usbiso   the USB installer ISO (RARE_ISO) as an owner uses it: written to a USB
 #                             stick, a blank (or Windows) NVMe drive, a USB drive and an SD card that
 #                             must stay untouched; install, restart, boot without the stick (usbiso())
+#   image/vm/test.sh rescue   the Rare Rescue menu on the installer stick (RARE_ISO), driven with a virtual pad against
+#                             broken drives: previous version, stuck update, missing GRUB, GameOS -> Rare OS keeping
+#                             files, refusals, a report on a FAT USB drive, 10 minutes idle (rescue())
 #
 # Env: IMAGE (default localhost/rare-os:test), WORK (disks, default /var/tmp/rare-vm),
 #      STORAGE (host container storage, default /var/lib/containers/storage),
@@ -523,6 +526,253 @@ usbiso() {
     return $ok
 }
 
+# Rare Rescue (the menu on the installer stick, image/installer/rescue/): each scenario builds a broken
+# internal NVMe drive, boots the stick (RARE_ISO) from the firmware's boot menu position, drives the
+# menu with a virtual pad (vpad.py), stops the VM, boots the drive WITHOUT the stick and checks it.
+#   1 previous  stock fedora-bootc:43 + a second deployment that never boots -> option 2 -> the first one boots
+#   2 stuck     junk in /ostree/repo/tmp, a pending deployment, boot_counter=1 -> option 3 -> boots, all gone
+#   3 grub      EFI/fedora/grubx64.efi deleted -> option 4 -> the file is back, the system boots
+#   4 switch    GameOS-like layout (ID=playtron, /var/home/playtron/KEEP-ME.txt) -> option 5 -> Rare OS boots,
+#               KEEP-ME.txt is there, the old system is still a deployment and a boot entry
+#   5 refuse    an empty drive and a drive without ostree -> options 2-5 -> not one byte of any disk changed
+#   6 report    option 6 with a FAT USB drive attached -> rescue-report-*.txt on it with the expected sections
+#   7 idle      the menu with no input for RESCUE_IDLE seconds (default 600) -> every disk byte for byte the same
+# Env: RARE_ISO (the installer ISO, required; it also carries the Rare OS image option 5 deploys),
+#      RESCUE_ONLY ("1 3 7": run only these), RESCUE_DISK_GB (default 24; scenario 4 uses 48),
+#      RESCUE_BOOT_WAIT (s until the stick shows its menu, default 240), RESCUE_ACT_WAIT (s an option gets,
+#      default 180; option 5: RESCUE_SWITCH_WAIT, default 2400), RESCUE_IDLE, BASE_IMAGE-like RESCUE_BASE
+#      (default quay.io/fedora/fedora-bootc:43).
+# The key sequences are in menu_do and the CONFIRM/BACK variables: if the menu's flow changes, adjust there.
+# Not run in the environment this was written in (no QEMU or podman): treat the first run as the test of the test.
+rescue() {
+    use_vsock
+    local iso="${RARE_ISO:?set RARE_ISO to rare-os-installer.iso}" base="${RESCUE_BASE:-quay.io/fedora/fedora-bootc:43}"
+    local gb="${RESCUE_DISK_GB:-24}" ok=0 want="${RESCUE_ONLY:-1 2 3 4 5 6 7}"
+    local disk="$WORK/rescue-disk.raw" usb="$WORK/rescue-usb.raw" sd="$WORK/rescue-sd.raw" pad="$WORK/rescue-pad.sock"
+    local CONFIRM="hold:a:3.5" BACK="a" # the confirmation (hold A) and the key that leaves a finished option
+    local boot_wait="${RESCUE_BOOT_WAIT:-240}" act_wait="${RESCUE_ACT_WAIT:-180}" switch_wait="${RESCUE_SWITCH_WAIT:-2400}"
+    check() { if [[ "$2" == 1 ]]; then echo "CHECK $1: PASS"; else echo "CHECK $1: FAIL"; ok=1; fi; }
+    wants() { [[ " $want " == *" $1 "* ]]; }
+    vm_running() { python3 -c "import sys; sys.path.insert(0, '$HERE'); import harness; sys.exit(0 if harness.running() else 1)"; }
+    vm_start() { python3 -c "import sys; sys.path.insert(0, '$HERE'); import harness; harness.start('$1')"; }
+    wait_gone() { local i; for i in $(seq 1 180); do vm_running || return 0; sleep 2; done; $H stop; }
+    whole() { sha256sum "$1" | cut -d' ' -f1; } # the whole file: a sparse 24 GB disk reads in a minute or two
+    export RARE_VM_DISK_BUS=nvme RARE_VM_RES="${RARE_VM_RES:-1920x1200}"
+    KARGS+=(--karg systemd.gpt_auto=0) # as in rebase(): a stock bootc disk has no separate /boot
+
+    # --- the virtual pad ---
+    pad_up() {
+        rm -f "$pad"
+        nohup python3 "$HERE/vpad.py" serve "$pad" > "$WORK/rescue-pad.dev" 2> "$WORK/rescue-pad.log" &
+        for _ in $(seq 1 50); do [[ -S "$pad" ]] && break; sleep 0.1; done
+        export RARE_VM_PAD; RARE_VM_PAD="$(head -1 "$WORK/rescue-pad.dev")"
+        [[ -e "$RARE_VM_PAD" ]] || { echo "no virtual pad (needs root and /dev/uinput)"; return 1; }
+    }
+    pad_down() { python3 "$HERE/vpad.py" send "$pad" quit 2>/dev/null || true; unset RARE_VM_PAD; }
+    pad() { python3 "$HERE/vpad.py" send "$pad" "$@"; }
+    # menu_do N [steps...]: the cursor starts on item 1; move to item N, pick it, then the extra steps.
+    menu_do() {
+        local n="$1" s=() i; shift
+        for ((i = 1; i < n; i++)); do s+=(down wait:0.4); done
+        s+=(a wait:3 "$@")
+        pad "${s[@]}"
+    }
+
+    # --- the stick, and a drive without it ---
+    stick_on() { export RARE_VM_ISO="$iso" RARE_VM_ISO_BUS=usb RARE_VM_ISO_FIRST=1 RARE_VM_NO_REBOOT=1; }
+    stick_off() { unset RARE_VM_ISO RARE_VM_ISO_BUS RARE_VM_ISO_FIRST RARE_VM_NO_REBOOT RARE_VM_USB_DISK RARE_VM_SD; }
+    # stick_session NAME WAIT_SECONDS STEP...: boots the stick on $disk, waits for the menu, sends the steps,
+    # waits WAIT_SECONDS for the option to finish, takes screenshots, stops the VM.
+    stick_session() {
+        local name="$1" wait_s="$2"; shift 2
+        rm -f "$RARE_VM_STATE"/vars-*.fd
+        $H stop; stick_on; pad_up || { ok=1; return 1; }
+        vm_start "$disk"
+        sleep "$boot_wait"; $H shot --out "$OUT/rescue-$name-1-menu.png" >/dev/null 2>&1 || true
+        pad "$@" || ok=1
+        sleep "$wait_s"; $H shot --out "$OUT/rescue-$name-2-done.png" >/dev/null 2>&1 || true
+        pad "$BACK" || true; sleep 5
+        $H stop; pad_down; stick_off
+    }
+    boot_disk() { # NAME: the drive alone, no stick; waits for SSH (over the vsock)
+        rm -f "$RARE_VM_STATE"/vars-*.fd
+        $H stop; stick_off
+        $H boot --disk "$disk" --name "rescue-$1" --out "$OUT" --wait-ssh "${WAIT:-1800}"
+    }
+    poweroff_guest() { $H ssh --timeout 30 --cmd 'systemctl poweroff' >/dev/null 2>&1 || true; wait_gone; $H stop; }
+
+    # --- disks ---
+    base_disk() { # SIZE_GB -> $disk: a stock fedora-bootc install (xfs), cached per size
+        local c="$WORK/rescue-base-$1.raw"
+        if [[ ! -f "$c" ]]; then
+            podman pull "$base" >/dev/null
+            install_disk "$base" "$c" "$1G" xfs
+        fi
+        rm -f "$disk"; cp --sparse=always "$c" "$disk"
+    }
+    attach() { local lo; lo="$(losetup -fP --show "$1")"; udevadm settle 2>/dev/null || true; sleep 1; echo "$lo"; }
+    small_disks() { # a FAT USB drive and an SD card, each with a file
+        local f lo
+        for f in "$usb" "$sd"; do
+            rm -f "$f"; truncate -s 4G "$f"
+            sgdisk -n 1:1MiB:+2GiB -t 1:0700 "$f" >/dev/null
+            lo="$(attach "$f")"; mkfs.vfat -n "$(basename "$f" .raw | tr a-z A-Z | cut -c8-)" "${lo}p1" >/dev/null
+            mkdir -p "$WORK/mnt"; mount "${lo}p1" "$WORK/mnt"; echo "keep $(date -u +%s)" > "$WORK/mnt/KEEP-ME.txt"; umount "$WORK/mnt"
+            losetup -d "$lo"
+        done
+    }
+    # A second deployment that never starts (systemd.unit=emergency.target), staged from a local registry,
+    # then finalized by the clean power-off: the drive's first entry is the broken one.
+    registry_up() {
+        podman rm -f rare-registry >/dev/null 2>&1 || true
+        mkdir -p "$WORK/registry"
+        podman run -d --name rare-registry -p 127.0.0.1:5000:5000 -v "$WORK/registry:/var/lib/registry" docker.io/library/registry:2
+        sleep 3
+        printf 'FROM %s\nRUN mkdir -p /usr/lib/bootc/kargs.d && echo "kargs = [\\"systemd.unit=emergency.target\\"]" > /usr/lib/bootc/kargs.d/90-rescue-test.toml\n' "$base" \
+            | podman build -q -t localhost/rare-rescue-broken:test -f - "$WORK" >/dev/null
+        podman push --tls-verify=false localhost/rare-rescue-broken:test localhost:5000/rescue-broken:test
+    }
+    registry_down() { podman rm -f rare-registry >/dev/null 2>&1 || true; rm -rf "$WORK/registry"; }
+    stage_broken() { # boots $disk, stages the broken image, powers off
+        $H boot --disk "$disk" --name "rescue-prep" --out "$OUT" --wait-ssh 1200 || ok=1
+        $H ssh --timeout 3000 --cmd "mkdir -p /etc/containers/registries.conf.d; printf '[[registry]]\nlocation = \"10.0.2.2:5000\"\ninsecure = true\n' > /etc/containers/registries.conf.d/50-rare-test.conf; bootc switch --transport registry 10.0.2.2:5000/rescue-broken:test 2>&1 | tail -n 3"
+    }
+    cmdline_ok() { # the guest runs the stock system, not the broken one
+        $H ssh --cmd 'cat /proc/cmdline; ostree admin status' | tee "$OUT/rescue-$1-state.txt" >/dev/null
+        grep -q 'emergency.target' "$OUT/rescue-$1-state.txt" && echo 0 || echo 1
+    }
+
+    echo "::group::rescue: the stick"
+    rm -f "$RARE_VM_STATE"/vars-*.fd; $H stop
+    { wants 1 || wants 2; } && registry_up
+    echo "::endgroup::"
+
+    if wants 1; then
+        echo "::group::rescue 1: option 2 starts the previous version"
+        base_disk "$gb"; stage_broken; poweroff_guest
+        # Option 2: the pick-list of deployments (index 1, the stock system, is preselected), then hold A.
+        stick_session prev1 "$act_wait" "$(printf '%s ' down a wait:3 wait:3 a wait:3 "$CONFIRM")" 2>/dev/null || true
+        boot_disk prev1 && check "1 option 2: the previous version boots" "$(cmdline_ok prev1)" || check "1 option 2: the previous version boots" 0
+        $H stop; echo "::endgroup::"
+    fi
+
+    if wants 2; then
+        echo "::group::rescue 2: option 3 cancels a stuck update"
+        base_disk "$gb"; stage_broken
+        $H ssh --cmd 'mount -o remount,rw /sysroot; d=$(mktemp -d /sysroot/ostree/repo/tmp/staging-rescuetest.XXXXXX); head -c 40M /dev/urandom > $d/partial; e=/sysroot/boot/grub2/grubenv; [ -f $e ] || e=/sysroot/boot/efi/EFI/fedora/grubenv; grub2-editenv $e set boot_counter=1 boot_success=0; grub2-editenv $e list' | tee "$OUT/rescue-stuck-prep.txt"
+        poweroff_guest
+        stick_session stuck "$act_wait" down down a wait:3 up up up wait:0.4 down wait:0.4 a wait:3 "$CONFIRM"
+        if boot_disk stuck; then
+            $H ssh --cmd 'e=/boot/grub2/grubenv; [ -f $e ] || e=/boot/efi/EFI/fedora/grubenv; echo ENV; grub2-editenv $e list; echo TMP; ls /sysroot/ostree/repo/tmp; echo; cat /proc/cmdline; ostree admin status' | tee "$OUT/rescue-stuck-after.txt"
+            check "2 option 3: the system boots (the pending one is gone)" "$(grep -q emergency.target "$OUT/rescue-stuck-after.txt" && echo 0 || echo 1)"
+            check "2 option 3: boot_counter is reset" "$(sed -n '/^ENV/,/^TMP/p' "$OUT/rescue-stuck-after.txt" | grep -q '^boot_counter=' && echo 0 || echo 1)"
+            check "2 option 3: the partial pull is gone" "$(grep -q 'staging-rescuetest' "$OUT/rescue-stuck-after.txt" && echo 0 || echo 1)"
+        else check "2 option 3: the system boots" 0; fi
+        $H stop; echo "::endgroup::"
+    fi
+    { wants 1 || wants 2; } && registry_down
+
+    if wants 3; then
+        echo "::group::rescue 3: option 4 puts GRUB back"
+        base_disk "$gb"
+        $H boot --disk "$disk" --name rescue-prep --out "$OUT" --wait-ssh 1200 || ok=1
+        to_guest "$HERE/esp.sh" /var/tmp/esp.sh
+        $H ssh --cmd 'esp=$(lsblk -nro PATH,PARTTYPE | awk "tolower(\$2)==\"c12a7328-f81f-11d2-ba4b-00a0c93ec93b\"{print \$1; exit}"); mkdir -p /mnt/esp; mount $esp /mnt/esp; rm -v /mnt/esp/EFI/fedora/grubx64.efi; ls /mnt/esp/EFI/fedora; umount /mnt/esp'
+        poweroff_guest
+        # Option 4: the pick-list of systems (the default one is preselected), then hold A.
+        stick_session grub "$act_wait" down down down a wait:3 a wait:3 "$CONFIRM"
+        if boot_disk grub; then
+            to_guest "$HERE/esp.sh" /var/tmp/esp.sh
+            $H ssh --cmd 'bash /var/tmp/esp.sh' | tee "$OUT/rescue-grub-after.txt"
+            check "3 option 4: grubx64.efi is back and is the image's" "$(grep -q '^ESP matches image: yes' "$OUT/rescue-grub-after.txt" && echo 1)"
+            check "3 option 4: the system boots" 1
+        else check "3 option 4: the system boots" 0; fi
+        $H stop; echo "::endgroup::"
+    fi
+
+    if wants 4; then
+        echo "::group::rescue 4: option 5 switches a GameOS layout to Rare OS and keeps the files"
+        base_disk 48
+        $H boot --disk "$disk" --name rescue-prep --out "$OUT" --wait-ssh 1200 || ok=1
+        $H ssh --cmd "sed -e 's/^ID=.*/ID=playtron/' -e 's/^NAME=.*/NAME=\"Playtron GameOS\"/' -e 's/^PRETTY_NAME=.*/PRETTY_NAME=\"Playtron GameOS\"/' /usr/lib/os-release > /tmp/os-release; rm -f /etc/os-release; cp /tmp/os-release /etc/os-release; mkdir -p /var/home/playtron; echo kept > /var/home/playtron/KEEP-ME.txt; cat /etc/os-release | head -3; ostree admin status"
+        poweroff_guest
+        stick_session switch "$switch_wait" down down down down a wait:3 "$CONFIRM"
+        if boot_disk switch; then
+            $H ssh --timeout 120 --cmd 'grep ^NAME= /etc/os-release; echo KEEP=$(cat /var/home/playtron/KEEP-ME.txt 2>&1); echo DEPLOYS=$(ostree admin status | grep -cE "[0-9a-f]{64}\.[0-9]+"); echo ENTRIES=$(ls /boot/loader/entries | wc -l); grep -l playtron /ostree/deploy/*/deploy/*/etc/os-release 2>/dev/null; ostree admin status' | tee "$OUT/rescue-switch-after.txt"
+            check "4 option 5: Rare OS boots" "$(grep -q '^NAME=.*Rare' "$OUT/rescue-switch-after.txt" && echo 1)"
+            check "4 option 5: the files in /var/home are still there" "$(grep -q '^KEEP=kept' "$OUT/rescue-switch-after.txt" && echo 1)"
+            check "4 option 5: the old system is still a deployment and a boot entry" "$(awk -F= '/^DEPLOYS=/{d=$2} /^ENTRIES=/{e=$2} END{print (d>=2 && e>=2) ? 1 : 0}' "$OUT/rescue-switch-after.txt")"
+            check "4 option 5: the old system's /etc still says GameOS" "$(grep -q 'os-release' "$OUT/rescue-switch-after.txt" && echo 1)"
+        else check "4 option 5: Rare OS boots" 0; fi
+        $H stop; echo "::endgroup::"
+    fi
+
+    if wants 5; then
+        echo "::group::rescue 5: unrecognized drives refuse options 2-5"
+        local kind n before after
+        for kind in empty noostree; do
+            rm -f "$disk"; truncate -s 8G "$disk"
+            if [[ $kind == noostree ]]; then
+                local lo
+                sgdisk -n 1:1MiB:0 -t 1:8300 "$disk" >/dev/null; lo="$(attach "$disk")"
+                mkfs.ext4 -q -F "${lo}p1"; mkdir -p "$WORK/mnt"; mount "${lo}p1" "$WORK/mnt"; head -c 5M /dev/urandom > "$WORK/mnt/data.bin"; umount "$WORK/mnt"; losetup -d "$lo"
+            fi
+            before="$(whole "$disk")"
+            # Each of 2-5: pick it, read why it is off, press A (and B) to come back. No confirmation is ever sent.
+            local steps=()
+            for n in 2 3 4 5; do
+                local d=(); for ((i = 1; i < n; i++)); do d+=(down wait:0.4); done
+                steps+=("${d[@]}" a wait:3 a wait:2 b wait:2)
+                for ((i = 1; i < n; i++)); do steps+=(up wait:0.4); done
+            done
+            stick_session "refuse-$kind" 5 "${steps[@]}"
+            after="$(whole "$disk")"
+            check "5 $kind drive: options 2-5 changed nothing" "$([[ "$before" == "$after" ]] && echo 1)"
+        done
+        echo "::endgroup::"
+    fi
+
+    if wants 6; then
+        echo "::group::rescue 6: option 6 writes a report to a FAT USB drive"
+        base_disk "$gb"; small_disks
+        export RARE_VM_USB_DISK="$usb"
+        # Option 6: the target pick-list (the USB drive is the only entry), then hold A.
+        stick_session report "$act_wait" down down down down down a wait:3 a wait:3 "$CONFIRM"
+        local lo rep
+        lo="$(attach "$usb")"; mkdir -p "$WORK/mnt"; mount -o ro "${lo}p1" "$WORK/mnt"
+        rep="$(ls "$WORK"/mnt/rescue-report-*.txt 2>/dev/null | head -1)"
+        check "6 option 6: rescue-report-*.txt is on the USB drive" "$([[ -n "$rep" ]] && echo 1)"
+        for s in 'ostree admin status' 'grubenv' 'lsblk'; do
+            check "6 option 6: the report has \"$s\"" "$([[ -n "$rep" ]] && grep -q "$s" "$rep" && echo 1)"
+        done
+        [[ -n "$rep" ]] && cp "$rep" "$OUT/rescue-report-sample.txt"
+        umount "$WORK/mnt"; losetup -d "$lo"
+        echo "::endgroup::"
+    fi
+
+    if wants 7; then
+        echo "::group::rescue 7: ${RESCUE_IDLE:-600} s with no input changes nothing"
+        base_disk "$gb"; small_disks
+        local b_d b_u b_s
+        b_d="$(whole "$disk")"; b_u="$(whole "$usb")"; b_s="$(whole "$sd")"
+        export RARE_VM_USB_DISK="$usb" RARE_VM_SD="$sd"
+        rm -f "$RARE_VM_STATE"/vars-*.fd; $H stop; stick_on; pad_up || ok=1
+        vm_start "$disk"
+        sleep "$boot_wait"; $H shot --out "$OUT/rescue-idle-1-menu.png" >/dev/null 2>&1 || true
+        sleep "${RESCUE_IDLE:-600}"; $H shot --out "$OUT/rescue-idle-2-later.png" >/dev/null 2>&1 || true
+        vm_running && check "7 idle: the stick is still showing the menu (VM still running)" 1 || check "7 idle: the stick is still showing the menu (VM still running)" 0
+        $H stop; pad_down; stick_off
+        check "7 idle: the internal drive is byte for byte the same" "$([[ "$(whole "$disk")" == "$b_d" ]] && echo 1)"
+        check "7 idle: the USB drive is byte for byte the same" "$([[ "$(whole "$usb")" == "$b_u" ]] && echo 1)"
+        check "7 idle: the SD card is byte for byte the same" "$([[ "$(whole "$sd")" == "$b_s" ]] && echo 1)"
+        echo "::endgroup::"
+    fi
+
+    $H stop; stick_off
+    [[ "${KEEP_DISK:-0}" == 1 ]] || rm -f "$disk" "$usb" "$sd"
+    return $ok
+}
+
 # The blue key screen (shim's MokManager) at the first start with Secure Boot on, walked with the
 # keys the installer's screen and docs/INSTALL.md list: Enroll MOK, Continue, Yes, password, Reboot.
 # A device on the previous release takes the new one the way Settings > System > Update now does it:
@@ -771,5 +1021,6 @@ case "${1:-}" in
     usbiso) usbiso ;;
     update) update ;;
     bootloader) bootloader ;;
-    *) echo "usage: $0 fresh|rebase|handheld|secureboot|usbiso|update|bootloader" >&2; exit 2 ;;
+    rescue) rescue ;;
+    *) echo "usage: $0 fresh|rebase|handheld|secureboot|usbiso|update|bootloader|rescue" >&2; exit 2 ;;
 esac
