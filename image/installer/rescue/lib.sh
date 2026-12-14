@@ -10,6 +10,8 @@ rl_battery() {
     local root="${1:-/sys/class/power_supply}" p cap="" st=""
     for p in "$root"/*; do
         [[ -r "$p/type" && "$(cat "$p/type")" == Battery ]] || continue
+        [[ "$(cat "$p/scope" 2>/dev/null)" == Device ]] && continue   # a controller or other peripheral, not the system
+        [[ "$(cat "$p/scope" 2>/dev/null)" == Device ]] && continue   # a controller or other peripheral
         cap="$(cat "$p/capacity" 2>/dev/null || true)"
         st="$(cat "$p/status" 2>/dev/null || echo Unknown)"
         [[ "$cap" =~ ^[0-9]+$ ]] && { echo "$cap $st"; return 0; }
@@ -71,7 +73,7 @@ rl_ostree_deployments() {
             flags = booted ? "booted" : ""
             line = $0
             while (match(line, /\([a-z, -]+\)/)) {
-                f = substr(line, RSTART + 1, RLENGTH - 2); gsub(/, */, ",", f)
+                f = substr(line, RSTART + 1, RLENGTH - 2); gsub(/, */, ",", f); gsub(/ /, "_", f)
                 flags = flags (flags ? "," : "") f
                 line = substr(line, RSTART + RLENGTH)
             }
@@ -98,11 +100,13 @@ rl_grubenv_set() {
     tmp="$f.rescue.$$"
     body="$({ [[ -r "$f" ]] && tr -d '\0' <"$f" | grep -E '^[A-Za-z_][A-Za-z0-9_]*=' | grep -v "^$key=" || true
               [[ "$val" == -unset ]] || printf '%s=%s\n' "$key" "$val"; })"
-    { printf '# GRUB Environment Block\n'; [[ -n "$body" ]] && printf '%s\n' "$body"; } >"$tmp" || return 1
+    { printf '# GRUB Environment Block\n'; if [[ -n "$body" ]]; then printf '%s\n' "$body"; fi; } >"$tmp" || { rm -f "$tmp"; return 1; }
     local size; size="$(wc -c <"$tmp")"
     (( size <= 1024 )) || { rm -f "$tmp"; return 1; }
     head -c $(( 1024 - size )) /dev/zero | tr '\0' '#' >>"$tmp"
-    mv -f "$tmp" "$f"
+    # write through the file itself, so a symlinked grubenv (to the EFI copy) stays a symlink
+    cat "$tmp" >"$f" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
 }
 
 # What boot_success / boot_counter say, in a sentence. $1 = boot_success, $2 = boot_counter.
@@ -211,7 +215,8 @@ rl_deploy_dir() {
 # GameOS | Rare OS | other:... of the deployment $1 (reads its /etc/os-release, else /usr/lib/os-release).
 rl_deploy_kind() {
     local f
-    for f in "$1/etc/os-release" "$1/usr/lib/os-release" "$1/usr/etc/os-release"; do
+    # The image's own identity first: /etc may carry a locally changed copy that survives a switch.
+    for f in "$1/usr/lib/os-release" "$1/etc/os-release" "$1/usr/etc/os-release"; do
         [[ -r "$f" ]] && { rl_os_kind "$f"; return; }
     done
     echo "other:unknown"

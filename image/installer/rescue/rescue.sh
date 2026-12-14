@@ -81,7 +81,7 @@ drain() { [[ $INPUT == py ]] && while read -r -t 0.05 -u 3 _; do :; done; return
 R=$'\033[0m' B=$'\033[1m' D=$'\033[2m' REV=$'\033[7m' RED=$'\033[1;31m' GRN=$'\033[1;32m' YEL=$'\033[1;33m'
 cls() { printf '\033[2J\033[H'; }
 title() { cls; printf '\n   %sRare Rescue%s  %s\n\n' "$B" "$R" "${1:-}"; }
-say() { printf '%s\n' "$*" | rl_wrap "$W" | sed 's/^/   /'; }
+say() { local a; for a in "$@"; do printf '%s\n' "$a"; done | rl_wrap "$W" | sed 's/^/   /'; }
 nl() { echo; }
 footer() { printf '\n   %s%s%s\n' "$D" "$*" "$R"; }
 HINT="D-pad or stick: move    A: choose    B: back"
@@ -156,6 +156,11 @@ umount_all() {
     MOUNT_RW=0
     return 0
 }
+# 0 when nothing of ours is mounted any more (the installer is about to repartition the drive).
+all_unmounted() {
+    local m; for m in "$USBMNT" "$ESPMNT" "$SYSROOT/boot" "$SYSROOT" "$PROBE"; do mounted "$m" && return 1; done
+    return 0
+}
 
 # Finds the internal drive and its ostree root, boot and EFI partitions, and mounts them read-only.
 # Sets SYS_OK=1 or SYS_WHY. Never guesses: anything unusual (encryption, several candidates) refuses.
@@ -163,13 +168,13 @@ find_sysroot() {
     SYS_OK=0 SYS_WHY="" ROOTDEV="" ROOTOPT="" BOOTDEV="" ESPDEV=""
     DISK="$(rl_pick_disk /sys/block "$SRC")"
     [[ -n "$DISK" ]] || { SYS_WHY="No internal drive was found."; return; }
-    local p fs pt lab roots=() opts=() crypt=0 o r
+    local p fs pt lab roots=() opts=() crypt=0 o r esps=() boots=()
     while read -r p; do
         fs="$(lsblk -ndo FSTYPE "$p" 2>/dev/null)"; pt="$(lsblk -ndo PARTTYPE "$p" 2>/dev/null)"; lab="$(lsblk -ndo LABEL "$p" 2>/dev/null)"
-        [[ "${pt,,}" == "$ESP_TYPE" ]] && { ESPDEV="$p"; continue; }
+        [[ "${pt,,}" == "$ESP_TYPE" ]] && { esps+=("$p"); continue; }
         [[ "$fs" == crypto_LUKS ]] && { crypt=1; continue; }
         case "$fs" in xfs|btrfs|ext4) ;; *) continue ;; esac
-        [[ "$lab" == boot && "$fs" != btrfs ]] && BOOTDEV="$p"
+        [[ "$lab" == boot && "$fs" != btrfs ]] && boots+=("$p")
         for o in "" "subvol=root"; do
             [[ -n "$o" && "$fs" != btrfs ]] && continue
             umount "$PROBE" 2>/dev/null
@@ -184,6 +189,10 @@ find_sysroot() {
         return
     fi
     (( ${#roots[@]} == 1 )) || { SYS_WHY="The internal drive holds ${#roots[@]} candidate systems, so Rare Rescue will not guess."; return; }
+    # exactly one EFI partition and at most one boot partition, as bootloader-update insists: never pick one of several
+    (( ${#esps[@]} == 1 )) && ESPDEV="${esps[0]}"
+    (( ${#boots[@]} <= 1 )) || { SYS_WHY="The internal drive has ${#boots[@]} partitions labelled boot, so Rare Rescue will not guess."; return; }
+    (( ${#boots[@]} == 1 )) && BOOTDEV="${boots[0]}"
     ROOTDEV="${roots[0]}" ROOTOPT="${opts[0]}"
     mount -o "ro${ROOTOPT:+,$ROOTOPT}" "$ROOTDEV" "$SYSROOT" 2>/dev/null || { SYS_WHY="The system partition would not mount."; return; }
     # A separate boot partition (GameOS, Rare OS) is mounted over /boot; a stock bootc disk keeps /boot in the root.
@@ -197,7 +206,7 @@ find_sysroot() {
 # remount everything read-write (for an option that writes) or read-only again.
 set_rw() {
     local m
-    for m in "$SYSROOT" "$SYSROOT/boot"; do mounted "$m" && { quiet mount -o remount,rw "$m" || return 1; }; done
+    for m in "$SYSROOT" "$SYSROOT/boot"; do mounted "$m" && { quiet mount -o remount,rw "$m" || { set_ro; return 1; }; }; done
     MOUNT_RW=1
 }
 set_ro() {
@@ -217,18 +226,27 @@ GRUBENV=""
 find_grubenv() {
     GRUBENV=""
     local f
-    for f in "$SYSROOT/boot/grub2/grubenv" "$SYSROOT/boot/efi/EFI/fedora/grubenv" "$ESPMNT/EFI/fedora/grubenv"; do
+    for f in "$SYSROOT/boot/grub2/grubenv" "$SYSROOT/boot/efi/EFI/fedora/grubenv"; do
         [[ -f "$f" ]] && { GRUBENV="$f"; return; }
     done
+    # a loader record that lives only on the EFI partition
+    if [[ -n "$ESPDEV" ]]; then
+        mounted "$ESPMNT" || esp_mount ro
+        [[ -f "$ESPMNT/EFI/fedora/grubenv" ]] && GRUBENV="$ESPMNT/EFI/fedora/grubenv"
+    fi
     return 0
 }
 # the 1024-byte block is rewritten whole; grub2-editenv does it when this stick has it
+# Returns 0 when boot_counter is gone afterwards, 1 when it could not be cleared or no record was found.
 env_unset_counter() {
     find_grubenv
-    [[ -n "$GRUBENV" ]] || { log "no grubenv found"; return 0; }
+    [[ -n "$GRUBENV" ]] || { log "no grubenv found"; return 1; }
+    [[ "$GRUBENV" == "$ESPMNT"/* ]] && quiet mount -o remount,rw "$ESPMNT"
     log "grubenv: $GRUBENV: unset boot_counter"
     if command -v grub2-editenv >/dev/null 2>&1; then quiet grub2-editenv "$GRUBENV" unset boot_counter
     else rl_grubenv_set "$GRUBENV" boot_counter -unset; fi
+    sync
+    [[ -z "$(rl_grubenv_get "$GRUBENV" boot_counter)" ]]
 }
 
 # Deployments of the sysroot: DEP_N, and arrays DEP_ID (CHECKSUM.SERIAL), DEP_FLAGS, DEP_KIND, DEP_DIR.
@@ -246,6 +264,7 @@ load_deployments() {
         DEP_N=$((i + 1))
     done < <(rl_ostree_deployments "$st")
 }
+kn() { local k="${DEP_KIND[$1]:-other:unknown}"; echo "${k#other:}"; }
 dep_line() { # index
     local k="${DEP_KIND[$1]}"; k="${k#other:}"
     printf '%d: %s  %s  %s' "$1" "$k" "${DEP_ID[$1]:0:12}" "$([[ "${DEP_FLAGS[$1]}" == - ]] && echo "" || echo "(${DEP_FLAGS[$1]})")"
@@ -285,7 +304,7 @@ check_text() { # used by the screen and the report
     fi
     if (( SYS_OK )); then
         load_deployments
-        echo "System: ${DEP_KIND[0]#other:} is the one that starts next. $DEP_N system(s) installed:"
+        echo "System: $(kn 0) is the one that starts next. $DEP_N system(s) installed:"
         for ((i = 0; i < DEP_N; i++)); do echo "  $(dep_line "$i")"; done
         find_grubenv
         if [[ -n "$GRUBENV" ]]; then echo "Last start: $(rl_boot_advice "$(rl_grubenv_get "$GRUBENV" boot_success)" "$(rl_grubenv_get "$GRUBENV" boot_counter)")"
@@ -306,7 +325,7 @@ opt_check() {
 opt_previous() {
     local items=() i sel
     load_deployments
-    (( DEP_N >= 2 )) || { title "Start the previous version"; say "Only one system is installed, so there is no previous version to start."; pause; return; }
+    (( DEP_N >= 2 )) || { title "Start the previous version"; say "Only one system is installed (or none could be read), so there is no previous version to start."; pause; return; }
     for ((i = 0; i < DEP_N; i++)); do items+=("$(dep_line "$i")$([[ $i == 0 ]] && echo '   <- starts now')"); done
     pick "Start which system next? (the previous one is selected)" 1 "${items[@]}" || return
     sel="$PICK"
@@ -316,14 +335,15 @@ opt_previous() {
         "It changes: the order of the boot entries on the boot partition, and it clears the loader's trial counter (boot_counter), so the loader does not go back to the newer system." \
         "It does not change: your files, games and settings, and the systems themselves. The other system stays installed." || return
     set_rw || { title "Could not write"; say "The internal drive would not mount for writing. Nothing was changed."; pause; return; }
-    local chosen="${DEP_ID[sel]}" out
-    out="$(cap ostree admin set-default --sysroot="$SYSROOT" "$sel")"; local rc=$?
-    env_unset_counter
+    local chosen="${DEP_ID[sel]}" out envok=1 rc
+    out="$(cap ostree admin set-default --sysroot="$SYSROOT" "$sel")"; rc=$?
+    env_unset_counter || envok=0
     load_deployments
     set_ro
     title "Start the previous version"
-    if (( rc == 0 )) && [[ "${DEP_ID[0]}" == "$chosen" ]]; then
-        say "${GRN}Done.${R} ${DEP_KIND[0]#other:} (${chosen:0:12}) starts next. Choose Restart."
+    if (( rc == 0 )) && [[ "${DEP_ID[0]:-}" == "$chosen" ]]; then
+        say "${GRN}Done.${R} $(kn 0) (${chosen:0:12}) starts next. Choose Restart."
+        (( envok )) || say "${YEL}Note:${R} the loader's trial counter could not be cleared (no readable record). If the device still starts the newer system, save a report (option 6)."
     else
         say "${RED}It did not work.${R} Nothing else was changed. The error:"; say "$out"
     fi
@@ -345,8 +365,9 @@ last_booted() {
     return 0
 }
 opt_cancel() {
-    local items=() i hint="" sel keep
+    local items=() i hint="" sel
     load_deployments
+    (( DEP_N )) || { title "Cancel a stuck update"; say "No installed system could be read, so there is nothing to clean up safely."; pause; return; }
     hint="$(last_booted)"
     for ((i = 0; i < DEP_N; i++)); do
         items+=("$(dep_line "$i")$([[ -n "$hint" && "${DEP_ID[i]}" == "$hint" ]] && echo '   <- ran at the last start')")
@@ -365,11 +386,11 @@ opt_cancel() {
         "It also: deletes partial downloads from the system store (ostree cleanup), clears the loader's trial counter (boot_counter), and empties the update cache (/var/cache/rpm-ostree) if there is one." \
         "It does not change: your files, games and settings, or the system you kept." || return
     set_rw || { title "Could not write"; say "The internal drive would not mount for writing. Nothing was changed."; pause; return; }
-    local ok=1 n
+    local ok=1 envok=1 n
     for ((n = ${#drop[@]} - 1; n >= 0; n--)); do quiet ostree admin undeploy --sysroot="$SYSROOT" "${drop[n]}" || ok=0; done
     rm -rf "$SYSROOT"/ostree/repo/tmp/staging-* 2>/dev/null
     quiet ostree admin cleanup --sysroot="$SYSROOT" || ok=0
-    env_unset_counter
+    env_unset_counter || envok=0
     local d
     for d in "$SYSROOT"/ostree/deploy/*/var/cache/rpm-ostree; do [[ -d "$d" ]] && rm -rf "${d:?}"/* 2>/dev/null; done
     local conf_file="" f cfg=""
@@ -378,8 +399,9 @@ opt_cancel() {
     load_deployments
     set_ro
     title "Cancel a stuck update"
-    if (( ok )); then say "${GRN}Done.${R} $DEP_N system(s) are installed now; ${DEP_KIND[0]#other:} starts next. Choose Restart."
+    if (( ok )); then say "${GRN}Done.${R} $DEP_N system(s) are installed now; $(kn 0) starts next. Choose Restart."
     else say "${RED}Part of it did not work.${R} The commands and their errors are in the report (option 6)."; fi
+    (( envok )) || say "${YEL}Note:${R} the loader's trial counter could not be cleared (no readable record)."
     [[ -n "$cfg" ]] && say "GameOS's update settings were left as they are: $cfg"
     pause
 }
@@ -389,34 +411,46 @@ opt_cancel() {
 opt_bootloader() {
     local items=() i sel files shim grub boot
     load_deployments
-    [[ -n "$ESPDEV" ]] || { title "Repair the boot loader"; say "The internal drive has no EFI system partition."; pause; return; }
+    (( DEP_N )) || { title "Repair the boot loader"; say "No installed system could be read, so there is no boot loader to restore from."; pause; return; }
+    [[ -n "$ESPDEV" ]] || { title "Repair the boot loader"; say "The internal drive has no single EFI system partition."; pause; return; }
     for ((i = 0; i < DEP_N; i++)); do items+=("$(dep_line "$i")"); done
     pick "Whose boot loader should be put back? (the system that starts next is selected)" 0 "${items[@]}" || return
     sel="$PICK"
     files="$(rl_find_bootloader "${DEP_DIR[sel]}")"
-    [[ -n "$files" ]] || { title "Repair the boot loader"; say "${DEP_KIND[sel]#other:} carries no single shim and GRUB pair Rare Rescue can use. Nothing was changed."; pause; return; }
+    [[ -n "$files" ]] || { title "Repair the boot loader"; say "$(kn "$sel") carries no single shim and GRUB pair Rare Rescue can use. Nothing was changed."; pause; return; }
     read -r shim grub boot <<<"$files"; [[ "$boot" == - ]] && boot=""
     power_gate 25 || return
     esp_mount ro || { title "Repair the boot loader"; say "The EFI partition would not mount."; pause; return; }
     local note=""
     [[ -f "$ESPMNT/EFI/fedora/grub.cfg" ]] || note="Note: the EFI partition has no EFI/fedora/grub.cfg. This repair does not recreate it, so the system may still not start. The report (option 6) records this."
     umount "$ESPMNT"
-    confirm "Rare Rescue will copy ${DEP_KIND[sel]#other:}'s own boot loader from ${DEP_ID[sel]:0:12} onto the EFI partition:" \
+    confirm "Rare Rescue will copy $(kn "$sel")'s own boot loader from ${DEP_ID[sel]:0:12} onto the EFI partition:" \
         "  shim  -> EFI/fedora/shimx64.efi" "  GRUB  -> EFI/fedora/grubx64.efi" "${boot:+  fallback -> EFI/BOOT/BOOTX64.EFI}" "" \
         "Both files come from the same system, never mixed. Other files on the partition and the firmware's boot entries are not touched. $note" || return
     esp_mount rw || { title "Repair the boot loader"; say "The EFI partition would not mount for writing. Nothing was changed."; pause; return; }
     mkdir -p "$ESPMNT/EFI/fedora" "$ESPMNT/EFI/BOOT"
-    local ok=1 pair src dst
+    # Two phases: every file is copied next to its target and checked first; only then are they renamed into place,
+    # one after the other, so a failed copy changes nothing and the pair is swapped as close together as possible.
+    local ok=1 pair src dst srcs=() dsts=() k stage="copy"
     for pair in "$shim:EFI/fedora/shimx64.efi" "$grub:EFI/fedora/grubx64.efi" ${boot:+"$boot:EFI/BOOT/BOOTX64.EFI"}; do
-        [[ "$boot" == - ]] && [[ "$pair" == -:* ]] && continue
         src="${pair%%:*}" dst="$ESPMNT/${pair#*:}"
-        if quiet cp "$src" "$dst.rescue-new" && sync && quiet mv -f "$dst.rescue-new" "$dst" \
-            && [[ "$(sha256sum <"$src")" == "$(sha256sum <"$dst")" ]]; then log "restored $dst"; else ok=0; rm -f "$dst.rescue-new"; fi
+        if quiet cp "$src" "$dst.rescue-new" && sync && [[ "$(sha256sum <"$src")" == "$(sha256sum <"$dst.rescue-new")" ]]; then
+            srcs+=("$src") dsts+=("$dst")
+        else ok=0; rm -f "$dst.rescue-new"; fi
     done
+    if (( ok )); then
+        stage="rename"
+        for dst in "${dsts[@]}"; do quiet mv -f "$dst.rescue-new" "$dst" || ok=0; done
+        sync
+        for k in "${!dsts[@]}"; do [[ "$(sha256sum <"${srcs[k]}")" == "$(sha256sum <"${dsts[k]}")" ]] || ok=0; done
+    else
+        for dst in "${dsts[@]}"; do rm -f "$dst.rescue-new"; done
+    fi
     umount "$ESPMNT"
     title "Repair the boot loader"
-    if (( ok )); then say "${GRN}Done.${R} The boot loader files match ${DEP_KIND[sel]#other:}'s. Choose Restart."; [[ -n "$note" ]] && say "$note"
-    else say "${RED}It did not work.${R} The old files are still in place where a copy failed. See the report (option 6)."; fi
+    if (( ok )); then say "${GRN}Done.${R} The boot loader files match $(kn "$sel")'s. Choose Restart."; [[ -n "$note" ]] && say "$note"
+    elif [[ $stage == copy ]]; then say "${RED}It did not work.${R} A file could not be copied, so nothing on the EFI partition was replaced. See the report (option 6)."
+    else say "${RED}It stopped part way.${R} The EFI partition may now hold a mix of old and new files. Run this repair again before you restart. See the report (option 6)."; fi
     pause
 }
 
@@ -434,54 +468,75 @@ opt_switch() {
     why="$(payload_state)"
     [[ -n "$why" ]] && { title "Switch to Rare OS"; say "$why"; pause; return; }
     load_deployments
+    (( DEP_N )) || { title "Switch to Rare OS"; say "No installed system could be read. Nothing was changed."; pause; return; }
     for ((i = 0; i < DEP_N; i++)); do [[ "${DEP_KIND[i]}" == "Rare OS" ]] && have_rare=1; done
     (( have_rare )) && { title "Switch to Rare OS"; say "Rare OS is already installed on this device. To start it, use option 2."; pause; return; }
     local gb; gb="$(free_gb)"
     (( gb >= 20 )) || { title "Switch to Rare OS"; say "Only ${gb} GB are free on the system drive; Rare OS needs about 20 GB. Nothing was changed."; pause; return; }
     power_gate 30 || return
-    local os="${DEP_OS[0]}" ref sbtext="" tag oci
+    local os="${DEP_OS[0]:-}" old0="${DEP_ID[0]}" ref sbtext="" tag oci
+    [[ -n "$os" ]] || { title "Switch to Rare OS"; say "The system's name could not be read. Nothing was changed."; pause; return; }
     ref="$(rl_ks_imgref "$REPO"/*.ks)"; ref="${ref:-$DEFAULT_REPO_REF}"
     tag="$(grep -o '"org.opencontainers.image.ref.name": *"[^"]*"' "$REPO/container/index.json" | head -1 | sed 's/.*: *"\(.*\)"/\1/')"
     oci="ostree-unverified-image:oci:$REPO/container${tag:+:$tag}"
     sb_on && sbtext="Secure Boot is on: Rare OS's key is queued, and a blue screen at the next start asks for it. That screen needs a USB keyboard (password: rare). No keyboard: cancel now and turn Secure Boot off in the firmware settings."
-    confirm "Rare Rescue will install the Rare OS image on this stick next to ${DEP_KIND[0]#other:}." "" \
+    confirm "Rare Rescue will install the Rare OS image on this stick next to $(kn 0)." "" \
         "Stays: your files, games, Wi-Fi and settings (/var and /etc are kept)." \
-        "Changes: Rare OS becomes the system that starts next. ${DEP_KIND[0]#other:} stays installed as the previous system and is pinned so updates do not remove it." \
+        "Changes: Rare OS becomes the system that starts next. $(kn 0) stays installed as the previous system and is pinned so updates do not remove it." \
         "Updates will follow $ref." "$sbtext" "This takes several minutes. Do not turn the device off." || return
     set_rw || { title "Could not write"; say "The internal drive would not mount for writing. Nothing was changed."; pause; return; }
+    # Pin the system that stays BEFORE the deploy, so the new deployment can never push it out of the boot list.
+    local pinned_by_us=0
+    if [[ "${DEP_FLAGS[0]}" != *pinned* ]]; then
+        quiet ostree admin pin --sysroot="$SYSROOT" 0 || { set_ro; title "Switch to Rare OS"; say "Could not protect $(kn 0) from being removed. Nothing was changed."; pause; return; }
+        pinned_by_us=1
+    fi
+    # put things back as they were: drop a deployment this run added, and the pin this run made
+    undo_switch() {
+        load_deployments
+        if [[ "${DEP_ID[0]:-}" != "$old0" ]]; then quiet ostree admin undeploy --sysroot="$SYSROOT" 0; fi
+        (( pinned_by_us )) && quiet ostree admin pin --sysroot="$SYSROOT" --unpin 0
+        load_deployments
+    }
     title "Switch to Rare OS"
     say "Installing Rare OS. This takes several minutes..."
     local rc
     cap ostree container image deploy --sysroot="$SYSROOT" --stateroot="$os" --imgref="$oci" --target-imgref="ostree-unverified-registry:$ref" >/dev/null
     rc=$?
     load_deployments
-    if (( rc != 0 )) || [[ "${DEP_KIND[0]}" != "Rare OS" ]]; then
-        set_ro; title "Switch to Rare OS"
-        say "${RED}It did not work.${R} Nothing is changed for the old system (it still starts first). Details are in the report (option 6)."
+    if (( rc != 0 )) || [[ "$(kn 0)" != "Rare OS" ]]; then
+        undo_switch; set_ro; title "Switch to Rare OS"
+        say "${RED}It did not work.${R} Rare OS was not installed, and the old system still starts first (any half-written Rare OS was removed). Details are in the report (option 6)."
         pause; return
     fi
-    quiet ostree admin pin --sysroot="$SYSROOT" 1
+    local keyq=0
     if sb_on; then
-        local key="" f
+        local key="" f t="" reason=""
         for f in "${DEP_DIR[0]}/etc/pki/akmods/certs/akmods-ublue.der" "${DEP_DIR[0]}/usr/etc/pki/akmods/certs/akmods-ublue.der"; do [[ -s "$f" ]] && key="$f" && break; done
-        [[ -d /sys/firmware/efi/efivars ]] && ! mountpoint -q /sys/firmware/efi/efivars && mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null
-        local queued=0
-        if [[ -n "$key" ]]; then
-            quiet mokutil --revoke-import; quiet mokutil --timeout -1
-            printf 'rare\nrare\n' | mokutil --import "$key" >>"$LOG" 2>&1
-            mokutil --test-key "$key" 2>&1 | tee -a "$LOG" | grep -q "already in the enrollment request" && queued=1
+        if [[ -z "$key" ]]; then reason="Rare OS's key was not found inside the new system."
+        else
+            t="$(mokutil --test-key "$key" 2>&1)"; log "mokutil --test-key: $t"
+            if [[ "$t" == *"already enrolled"* ]]; then keyq=2   # trusted already: no blue screen needed
+            else
+                quiet mokutil --revoke-import; quiet mokutil --timeout -1
+                printf 'rare\nrare\n' | mokutil --import "$key" >>"$LOG" 2>&1
+                t="$(mokutil --test-key "$key" 2>&1)"; log "mokutil --test-key: $t"
+                [[ "$t" == *"already in the enrollment request"* ]] && keyq=1
+                (( keyq )) || reason="The firmware did not take Rare OS's key request."
+            fi
         fi
-        if (( ! queued )); then
-            quiet ostree admin undeploy --sysroot="$SYSROOT" 0
-            set_ro; title "Switch to Rare OS"
-            say "${RED}Secure Boot is on and the firmware did not take Rare OS's key request.${R} Rare OS was removed again, so the device starts as before. Turn Secure Boot off in the firmware settings and try again."
+        if [[ -n "$reason" ]]; then
+            undo_switch; set_ro; title "Switch to Rare OS"
+            say "${RED}Secure Boot is on and Rare OS cannot start without its key.${R} $reason Rare OS was removed again, so the device starts as before. Turn Secure Boot off in the firmware settings and try again."
             pause; return
         fi
     fi
     load_deployments; set_ro
     title "Switch to Rare OS"
-    say "${GRN}Done.${R} Rare OS starts next; ${DEP_KIND[1]#other:} stays as the previous system. Choose Restart."
-    sb_on && say "Plug in a USB keyboard before you restart: at the blue screen choose Enroll MOK, Continue, Yes, type rare, Reboot."
+    say "${GRN}Done.${R} Rare OS starts next; $(kn 1) stays as the previous system. Choose Restart."
+    [[ "${DEP_FLAGS[1]:-}" == *pinned* ]] || say "${YEL}Note:${R} the previous system is not pinned, so a later update may remove it."
+    (( keyq == 1 )) && say "Plug in a USB keyboard before you restart: at the blue screen choose Enroll MOK, Continue, Yes, type rare, Reboot."
+    (( keyq == 2 )) && say "Secure Boot is on and Rare OS's key is already trusted: no blue screen."
     pause
 }
 
@@ -514,6 +569,8 @@ usb_candidates() { # lines "DEVICE|description": FAT or exFAT partitions on USB 
         fs="$(lsblk -ndo FSTYPE "$p" 2>/dev/null)"; [[ "$fs" == vfat || "$fs" == exfat ]] || continue
         disk="$(lsblk -ndo PKNAME "$p" 2>/dev/null)"; [[ -n "$disk" && "$disk" != "$SRC" && "$disk" != "$DISK" ]] || continue
         [[ "$(lsblk -ndo PARTTYPE "$p" 2>/dev/null | tr A-Z a-z)" == "$ESP_TYPE" ]] && continue
+        lsblk -nro FSTYPE "/dev/$disk" 2>/dev/null | grep -q iso9660 && continue      # the stick's own ISO layout
+        lsblk -nro MOUNTPOINTS "/dev/$disk" 2>/dev/null | grep -q '^/run/install' && continue
         tran="$(lsblk -ndo TRAN "/dev/$disk" 2>/dev/null)"
         [[ "$tran" == usb || "$disk" == mmcblk* ]] || continue
         size="$(lsblk -ndo SIZE "$p")"
@@ -526,6 +583,16 @@ opt_report() {
     cands+=("The internal drive (/var/lib/rare on the device)")
     local def=$(( ${#cands[@]} - 1 )); (( ${#devs[@]} )) && def=0
     pick "Where should the report go?" "$def" "${cands[@]}" || return
+    if (( PICK >= ${#devs[@]} && ! SYS_OK )); then
+        title "Save a report"; say "The internal drive has no system Rare Rescue recognizes, so there is no place on it to save to. Plug in a FAT or exFAT USB drive or SD card and try again."; pause; return
+    fi
+    if (( PICK < ${#devs[@]} )); then
+        confirm "Rare Rescue will write one text file, $name, to ${cands[PICK]}." "" \
+            "It contains the system status, the loader's record, the last start's log, the drive list, battery and drive health, and the commands this tool ran. Nothing else on that drive is touched." || return
+    else
+        confirm "Rare Rescue will write one text file, $name, to /var/lib/rare on the internal drive." "" \
+            "It contains the system status, the loader's record, the last start's log, the drive list, battery and drive health, and the commands this tool ran. The system partition is mounted for writing for a moment; nothing else on it is changed." || return
+    fi
     local tmp="$RUN/report.txt"
     title "Save a report"; say "Collecting..."
     report_text >"$tmp" 2>&1
@@ -550,6 +617,11 @@ opt_erase() {
         "The next screen names the internal drive it erases and counts down 20 seconds; power off to cancel there. This is the installer's own screen, unchanged." \
         "Everything on the internal drive is removed. The USB stick is not touched." || return
     umount_all
+    if ! all_unmounted; then
+        title "Erase and install"
+        say "Something on the internal drive is still in use, so the erase screen was not started and nothing was erased. Choose Restart, then try again."
+        pause; return
+    fi
     exec 3<&- 2>/dev/null
     exit 42
 }
@@ -560,6 +632,9 @@ power_off() { umount_all; log "power off"; systemctl poweroff 2>/dev/null || pow
 restart() { umount_all; log "restart"; systemctl reboot 2>/dev/null || reboot; sleep 3600; }
 
 trap 'umount_all; exit 1' TERM HUP
+trap 'umount_all' EXIT
+# Secure Boot state (and mokutil) need efivarfs
+[[ -d /sys/firmware/efi/efivars ]] && ! mountpoint -q /sys/firmware/efi/efivars && mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null
 stick_disk
 find_sysroot
 power_refresh
@@ -570,7 +645,8 @@ LABELS=("Check this device" "Start the previous version" "Cancel a stuck update"
 disabled_why() {
     case "$1" in
         2|3|4|5)
-            (( SYS_OK )) || { echo "$SYS_WHY"; return; } ;;&
+            (( SYS_OK )) || { echo "$SYS_WHY"; return; }
+            command -v ostree >/dev/null 2>&1 || { echo "This stick has no ostree tool."; return; } ;;&
         2) command -v ostree >/dev/null && ostree admin set-default --help >/dev/null 2>&1 || echo "This stick's ostree has no set-default." ;;
         4) [[ -n "$ESPDEV" ]] || echo "No EFI system partition on the internal drive." ;;
         5) payload_state ;;

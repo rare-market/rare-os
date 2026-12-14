@@ -12,3 +12,5 @@ launcher/dist-mock/
 launcher/crates/target/
 launcher/crates/Cargo.lock
 .leakcheck-terms
+__pycache__/
+*.pyc

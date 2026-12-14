@@ -44,9 +44,20 @@ class Mapper:
         self.a_fired = False
         self.held = {}         # source -> [direction, since, last_emit]
         self.stick = {}        # (dev, axis) -> -1 / 0 / 1
+        self.a_dev = None
 
     def add_device(self, dev, pad, abs_range=None):
         self.devices[dev] = {"pad": pad, "abs": abs_range or {}}
+
+    def remove_device(self, dev):
+        """Forget a device that went away, with anything it was holding down."""
+        self.devices.pop(dev, None)
+        for k in [k for k in self.held if k[0] == dev]:
+            del self.held[k]
+        for k in [k for k in self.stick if k[0] == dev]:
+            del self.stick[k]
+        if self.a_dev == dev:
+            self.a_since, self.a_fired, self.a_dev = None, False, None
 
     def _direction(self, source, direction, now, out):
         cur = self.held.get(source)
@@ -67,11 +78,11 @@ class Mapper:
             if code in A_KEYS:
                 if value == 1:
                     if self.a_since is None:
-                        self.a_since, self.a_fired = now, False
+                        self.a_since, self.a_fired, self.a_dev = now, False, dev
                 elif value == 0 and self.a_since is not None:
-                    if not self.a_fired and now - self.a_since < self.hold:
-                        out.append("a")
-                    self.a_since, self.a_fired = None, False
+                    if not self.a_fired:
+                        out.append("a" if now - self.a_since < self.hold else "ahold")
+                    self.a_since, self.a_fired, self.a_dev = None, False, None
             elif value == 1 and code in B_KEYS:
                 out.append("b")
             elif value == 1 and code in BUTTON_KEYS:
@@ -171,7 +182,7 @@ def main(argv):
                 if p not in paths:
                     os.close(fd)
                     del fds[fd]
-                    mapper.devices.pop(fd, None)
+                    mapper.remove_device(fd)
             for p in sorted(paths - set(fds.values()) - ignored):
                 try:
                     fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
@@ -192,6 +203,7 @@ def main(argv):
             ready = select.select(list(fds), [], [], timeout)[0] if fds else (time.sleep(timeout) or [])
         except (OSError, ValueError):
             ready = []
+            time.sleep(min(timeout, 0.2))
         names = []
         for fd in ready:
             try:
@@ -201,7 +213,7 @@ def main(argv):
             except OSError:             # unplugged
                 os.close(fd)
                 fds.pop(fd, None)
-                mapper.devices.pop(fd, None)
+                mapper.remove_device(fd)
                 continue
             for off in range(0, len(data) - EVENT.size + 1, EVENT.size):
                 _, _, typ, code, value = EVENT.unpack_from(data, off)
