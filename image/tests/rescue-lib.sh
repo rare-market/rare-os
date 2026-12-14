@@ -288,6 +288,15 @@ $sh/BOOT/fbx64.efi:EFI/BOOT/fbx64.efi"
 eq "bootloader_extras: no fallback shim, no fbx64" "$(rl_bootloader_extras "$sh/fedora/shimx64.efi" -)" "$sh/fedora/mmx64.efi:EFI/fedora/mmx64.efi"
 eq "bootloader_extras: no shim, nothing" "$(rl_bootloader_extras "" "")" ""
 
+# grub2 has an epoch: Fedora's /usr/lib/efi folder is named 1:2.12-83.fc45
+ep="$T/epoch"; rm -rf "$ep"; mkdir -p "$ep/usr/lib/efi/shim/16.1-7/EFI/fedora" "$ep/usr/lib/efi/grub2/1:2.12-83.fc45/EFI/fedora"
+touch "$ep/usr/lib/efi/shim/16.1-7/EFI/fedora/shimx64.efi" "$ep/usr/lib/efi/grub2/1:2.12-83.fc45/EFI/fedora/grubx64.efi"
+eq "find_bootloader: a GRUB folder with an epoch colon" "$(rl_find_bootloader "$ep")" "$ep/usr/lib/efi/shim/16.1-7/EFI/fedora/shimx64.efi $ep/usr/lib/efi/grub2/1:2.12-83.fc45/EFI/fedora/grubx64.efi -"
+pr="$ep/usr/lib/efi/grub2/1:2.12-83.fc45/EFI/fedora/grubx64.efi:EFI/fedora/grubx64.efi"
+eq "pair_src: keeps the epoch colon in the source" "$(rl_pair_src "$pr")" "$ep/usr/lib/efi/grub2/1:2.12-83.fc45/EFI/fedora/grubx64.efi"
+eq "pair_dst: the EFI path" "$(rl_pair_dst "$pr")" "EFI/fedora/grubx64.efi"
+[[ -f "$(rl_pair_src "$pr")" ]] && ok "pair_src: the source file exists" || no "pair_src: the source file exists"
+
 # ------------------------------------------------------------------ kickstart image ref
 ks="$T/ks.ks"
 printf '%s\n' '%post --erroronfail' 'bootc switch --mutate-in-place --transport registry ghcr.io/rare-market/rare-os:stable' '%end' >"$ks"

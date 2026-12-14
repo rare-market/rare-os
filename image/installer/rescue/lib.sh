@@ -253,6 +253,11 @@ rl_bootloader_extras() {
     return 0
 }
 
+# "SRC:EFI-PATH" as used for the boot loader copy: the EFI path has no colon, the source can (grub2's epoch
+# in /usr/lib/efi/grub2/1:2.12-83.fc45/EFI/fedora/grubx64.efi), so the split is at the last colon.
+rl_pair_src() { echo "${1%:*}"; }
+rl_pair_dst() { echo "${1##*:}"; }
+
 # The image ref the installer's kickstart tells the installed system to follow ("bootc switch ...
 # REF:stable"), from the kickstart file(s) $@. Prints the ref or nothing.
 rl_ks_imgref() {

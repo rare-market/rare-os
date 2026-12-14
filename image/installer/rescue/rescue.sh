@@ -445,7 +445,8 @@ opt_bootloader() {
     # one after the other, so a failed copy changes nothing and the pair is swapped as close together as possible.
     local ok=1 pair src dst srcs=() dsts=() k stage="copy"
     for pair in "$shim:EFI/fedora/shimx64.efi" "$grub:EFI/fedora/grubx64.efi" ${boot:+"$boot:EFI/BOOT/BOOTX64.EFI"} ${extras[@]+"${extras[@]}"}; do
-        src="${pair%%:*}" dst="$ESPMNT/${pair#*:}"
+        # split at the last colon: the source path itself can hold one (grub2's epoch, /usr/lib/efi/grub2/1:2.12-83.fc45/...)
+        src="$(rl_pair_src "$pair")" dst="$ESPMNT/$(rl_pair_dst "$pair")"
         if quiet cp "$src" "$dst.rescue-new" && sync && [[ "$(sha256sum <"$src")" == "$(sha256sum <"$dst.rescue-new")" ]]; then
             srcs+=("$src") dsts+=("$dst")
         else ok=0; rm -f "$dst.rescue-new"; fi
