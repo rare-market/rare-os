@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests for the Rare Rescue helpers (image/installer/rescue/lib.sh) against fixture directories.
-# Needs bash, awk, sed, fold (Linux or Git Bash). No root.
+# Needs bash, awk and sed (Linux or Git Bash). No root.
 #   image/tests/rescue-lib.sh
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -338,7 +338,7 @@ rule_cfg="$(grep -c 'readlink -f "\$d" | grep -qE "/usb|/mmc"' "$CFG")"
 eq "drift: the /usb|/mmc path rule is in both" "$rule_lib/$rule_cfg" "1/1"
 : "$pat"
 
-# ------------------------------------------------------------------ review fixes
+# ------------------------------------------------------------------ edge cases
 mk_ps 60 Discharging; echo Device >"$ps/BAT0/scope"
 eq "battery: a peripheral battery (scope Device) is not the system battery" "$(rl_battery "$ps")" "none"
 ge2="$T/lastvar.env"; printf '# GRUB Environment Block\nonly=1\n' >"$ge2"

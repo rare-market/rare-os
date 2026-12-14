@@ -181,8 +181,8 @@ umount_all() {
     return 0
 }
 # While the menu only looks, the internal drive's partitions are also read-only at the block layer: a read-only
-# mount alone still lets XFS write its log and superblock (the VM's idle test saw the drive change with nothing
-# chosen). An option that writes lifts the flag for exactly the partitions it writes, and puts it back after.
+# mount alone still lets XFS write its log and superblock. An option that writes lifts the flag for exactly the
+# partitions it writes, and puts it back after.
 # Only partitions: a read-only whole drive makes every partition on it read-only too.
 RO_DEVS=()
 hold_ro() {

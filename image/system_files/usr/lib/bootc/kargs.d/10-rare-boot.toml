@@ -1,7 +1,7 @@
 # Where /boot is a folder in the root rather than its own partition (bootc install to-disk, the VM
 # tests), systemd-gpt-auto-generator would automount the EFI partition over /boot. ostree then can't
 # remount /boot to finish a staged update at shutdown ("Remounting /boot read-write: Invalid
-# argument") and the device quietly keeps booting the old system. Seen in the VM rebase test. The
+# argument") and the device quietly keeps booting the old system. The
 # USB installer (anaconda), like GameOS, gives /boot its own partition, which fstab mounts: there the
 # generator stays away and this changes nothing, so it is set for every install.
 kargs = ["systemd.gpt_auto=0"]

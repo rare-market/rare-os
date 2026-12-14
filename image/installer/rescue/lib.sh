@@ -265,7 +265,7 @@ rl_ks_imgref() {
 }
 
 # Text wrapped to the console at spaces: $1 = width. awk, not fold: the installer environment (anaconda's
-# stage2) has no fold, and `fold | sed` there printed nothing, so every sentence of the menu was blank.
+# stage2) has no fold.
 # A line that fits is printed as it is (indentation kept); a longer one is re-flowed word by word, and a
 # word longer than the width is cut.
 rl_wrap() {
