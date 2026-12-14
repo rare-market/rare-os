@@ -56,6 +56,8 @@ pub struct AppEntry {
     pub icon: String,
     #[serde(default)]
     pub about: String,
+    /// Opens only in Google Chrome or Microsoft Edge (`Browser::drm`): Widevine for protected video
+    /// (Netflix), or H.264 in WebRTC, which Rare's CEF lacks (and Chromium may).
     #[serde(default)]
     pub drm: bool,
     /// What playing needs (a subscription, an account), in plain words.
@@ -145,7 +147,8 @@ pub fn run_id(id: &str) -> String {
 
 // ---------- the device ----------
 
-/// A Chromium-based browser. `drm`: ships Widevine, so Netflix and other protected video play.
+/// A Chromium-based browser. `drm`: Google's or Microsoft's build, with Widevine (Netflix and other
+/// protected video play) and the H.264 decoder WebRTC needs for Xbox Cloud Gaming.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Browser {
     pub name: &'static str,
@@ -403,6 +406,16 @@ pub fn chrome_args(b: &Browser, app_id: &str, url: Option<&str>, user_agent: Opt
 
 /// How to open `app` (with way `which`, or the default), or what to install first.
 pub fn plan(app: &AppEntry, which: Option<usize>, env: &Env) -> Result<Plan, String> {
+    plan_with(app, which, None, env)
+}
+
+/// `plan` with the default way, opened at `url` instead of the way's own page: a cloud game's
+/// deep link (apps::cloud), with the app's sign-in (the same webview storage or Chrome profile).
+pub fn plan_at(app: &AppEntry, url: &str, env: &Env) -> Result<Plan, String> {
+    plan_with(app, None, Some(url), env)
+}
+
+fn plan_with(app: &AppEntry, which: Option<usize>, at: Option<&str>, env: &Env) -> Result<Plan, String> {
     let st = status(app, env);
     let i = match which {
         Some(i) if i < app.ways.len() => i,
@@ -421,13 +434,14 @@ pub fn plan(app: &AppEntry, which: Option<usize>, env: &Env) -> Result<Plan, Str
     }
     let (controller, back) = (w.controller(), w.back());
     Ok(match w.kind() {
-        Some(Kind::Webview) => Plan::Webview { url: w.webview.clone().unwrap_or_default(), controller, wallet: w.wallet == Some(true), web: WebOpts::of(w) },
+        Some(Kind::Webview) => Plan::Webview { url: at.map(str::to_string).or_else(|| w.webview.clone()).unwrap_or_default(), controller, wallet: w.wallet == Some(true), web: WebOpts::of(w) },
         Some(k @ (Kind::ChromeApp | Kind::Chrome)) => {
             let b = env.browser(app.drm).ok_or("No browser")?;
-            let url = if k == Kind::ChromeApp { w.chrome_app.as_deref() } else { None };
+            let url = if k == Kind::ChromeApp { at.or(w.chrome_app.as_deref()) } else { None };
             let (program, args) = chrome_args(b, &app.id, url, w.user_agent.as_deref(), env);
             Plan::Spawn { program, args, controller, back }
         }
+        _ if at.is_some() => return Err(format!("{} can't open a page", app.name)),
         Some(Kind::Flatpak) => Plan::Spawn { program: "flatpak".into(), args: vec!["run".into(), w.flatpak.clone().unwrap_or_default()], controller, back },
         Some(Kind::Exec) => {
             let mut e = w.exec.clone().unwrap_or_default();
@@ -438,6 +452,38 @@ pub fn plan(app: &AppEntry, which: Option<usize>, env: &Env) -> Result<Plan, Str
         Some(Kind::Battlenet) => Plan::Battlenet { exe: env.battlenet.clone().ok_or("Battle.net isn't installed")?, controller, back },
         None => return Err("This app has no way to open".into()),
     })
+}
+
+/// What a Flatpak browser needs to read the controller itself: udev's device database. Chrome
+/// finds gamepads through libudev, and the Flathub sandbox has /dev/input but not /run/udev, so
+/// without it the Gamepad API never lists the pad.
+pub const UDEV_OVERRIDE: &str = "--filesystem=/run/udev:ro";
+
+/// The Flatpak browser of a plan whose page reads the controller (a gamepad way in Chrome): it
+/// gets `UDEV_OVERRIDE` before it starts. Only browsers: other Flatpaks keep their own sandbox.
+pub fn pad_browser(plan: &Plan) -> Option<&'static str> {
+    let Plan::Spawn { program, args, controller: Controller::Gamepad, .. } = plan else { return None };
+    if program != "flatpak" || args.first().map(String::as_str) != Some("run") {
+        return None;
+    }
+    let id = args.get(1)?;
+    BROWSERS.iter().find(|b| b.flatpak && b.id == id.as_str()).map(|b| b.id)
+}
+
+/// Whether a Flatpak override file (`flatpak override --user` writes
+/// ~/.local/share/flatpak/overrides/<app id>) already lets the app read /run/udev.
+pub fn has_udev(overrides: &str) -> bool {
+    let mut context = false;
+    for line in overrides.lines().map(str::trim) {
+        if line.starts_with('[') {
+            context = line == "[Context]";
+        } else if context {
+            if let Some(v) = line.strip_prefix("filesystems=") {
+                return v.split(';').map(str::trim).any(|f| matches!(f, "/run/udev" | "/run/udev:ro" | "/run/udev:rw"));
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -591,22 +637,86 @@ mod tests {
     }
 
     #[test]
-    fn cloud_gaming_opens_in_rare_with_the_real_pad() {
-        for (id, host, ua) in [("xcloud", "www.xbox.com", "Edg/"), ("geforcenow", "play.geforcenow.com", "CrOS")] {
-            let a = get(id).unwrap();
-            assert!(a.plan.as_deref().is_some_and(|p| !p.is_empty()), "{id}: plan note");
-            // Rare's window always works; Chrome is the second way once it is installed.
-            let st = status(a, &env(&[]));
-            assert_eq!(st.way, Some(0));
-            assert_eq!(st.controller, Some(Controller::Gamepad));
-            let Plan::Webview { url, controller, wallet, web } = plan(a, None, &env(&[])).unwrap() else { panic!("{id}: not a webview") };
-            assert!(url.contains(host), "{id}: {url}");
-            assert_eq!(controller, Controller::Gamepad);
-            assert!(!wallet && web.stream);
-            assert_eq!(web.pad_hosts, vec![host.to_string()]);
-            assert!(web.user_agent.unwrap().contains(ua));
-            assert_eq!(status(a, &env(&["com.google.Chrome"])).other_ways, vec![1]);
-        }
+    fn geforce_now_opens_in_rare_with_the_real_pad() {
+        let a = get("geforcenow").unwrap();
+        assert!(a.plan.as_deref().is_some_and(|p| !p.is_empty()));
+        // Rare's window always works; Chrome is the second way once it is installed.
+        let st = status(a, &env(&[]));
+        assert_eq!(st.way, Some(0));
+        assert_eq!(st.controller, Some(Controller::Gamepad));
+        let Plan::Webview { url, controller, wallet, web } = plan(a, None, &env(&[])).unwrap() else { panic!("not a webview") };
+        assert!(url.contains("play.geforcenow.com"), "{url}");
+        assert_eq!(controller, Controller::Gamepad);
+        assert!(!wallet && web.stream);
+        assert_eq!(web.pad_hosts, vec!["play.geforcenow.com".to_string()]);
+        assert!(web.user_agent.unwrap().contains("CrOS"));
+        assert_eq!(status(a, &env(&["com.google.Chrome"])).other_ways, vec![1]);
+        // A game's tile opens Rare's window at its deep link, with the app's storage.
+        let deep = "https://play.geforcenow.com/mall/#/deeplink?game-id=1";
+        let Plan::Webview { url, web, .. } = plan_at(a, deep, &env(&["com.google.Chrome"])).unwrap() else { panic!("not a webview") };
+        assert_eq!((url.as_str(), web.stream), (deep, true));
+    }
+
+    #[test]
+    fn xcloud_streams_in_chrome() {
+        // Xbox Cloud Gaming streams H.264 only, which Rare's CEF can't decode: Chrome, like Netflix.
+        let a = get("xcloud").unwrap();
+        assert!(a.plan.as_deref().is_some_and(|p| !p.is_empty()));
+        assert!(a.ways.iter().all(|w| w.kind() == Some(Kind::ChromeApp)), "no way through Rare's window");
+        let st = status(a, &env(&[]));
+        assert_eq!(st.way, None);
+        assert_eq!(st.offer.unwrap().flatpak, "com.google.Chrome");
+        assert!(plan(a, None, &env(&[])).unwrap_err().contains("Google Chrome"));
+
+        let mut e = env(&["com.google.Chrome"]);
+        e.scale = Some(1.5);
+        let st = status(a, &e);
+        assert_eq!((st.way, st.opens_in.as_deref(), st.controller), (Some(0), Some("Google Chrome"), Some(Controller::Gamepad)));
+        let p = plan(a, None, &e).unwrap();
+        let Plan::Spawn { program, args, controller, .. } = &p else { panic!("not Chrome") };
+        assert_eq!(program, "flatpak");
+        assert_eq!(&args[..5], ["run", "com.google.Chrome", "--app=https://www.xbox.com/play", "--user-data-dir=/home/b/.var/app/com.google.Chrome/data/rare-apps/xcloud", "--start-fullscreen"]);
+        assert!(args.iter().any(|a| a.starts_with("--user-agent=") && a.contains("Edg/")));
+        assert!(args.contains(&"--force-device-scale-factor=1.5".to_string()));
+        // The page reads the pad itself: no pointer mode, and Chrome may read udev's database.
+        assert_eq!(*controller, Controller::Gamepad);
+        assert_eq!(pad_browser(&p), Some("com.google.Chrome"));
+
+        // A game's tile: the same profile (one sign-in) at the game's deep link.
+        let deep = "https://www.xbox.com/en-US/play/launch/fortnite/BT5P2X999VH2";
+        let Plan::Spawn { args, controller, .. } = plan_at(a, deep, &e).unwrap() else { panic!("not Chrome") };
+        assert_eq!(args[2], format!("--app={deep}"));
+        assert_eq!(args[3], "--user-data-dir=/home/b/.var/app/com.google.Chrome/data/rare-apps/xcloud");
+        assert_eq!(controller, Controller::Gamepad);
+        assert!(plan_at(a, deep, &env(&[])).unwrap_err().contains("Google Chrome"));
+    }
+
+    #[test]
+    fn only_a_flatpak_browser_reading_the_pad_gets_udev() {
+        let e = env(&["com.google.Chrome", "org.telegram.desktop"]);
+        // Netflix in Chrome: the pad is a mouse, Chrome reads no controller.
+        assert_eq!(pad_browser(&plan(get("netflix").unwrap(), None, &e).unwrap()), None);
+        // A Flatpak that is not a browser keeps its sandbox.
+        assert_eq!(pad_browser(&plan(get("telegram").unwrap(), None, &e).unwrap()), None);
+        // Rare's window, and GeForce NOW's Chrome way, which reads the pad too.
+        let g = get("geforcenow").unwrap();
+        assert_eq!(pad_browser(&plan(g, None, &e).unwrap()), None);
+        assert_eq!(pad_browser(&plan(g, Some(1), &e).unwrap()), Some("com.google.Chrome"));
+        // Chrome on PATH has no sandbox to open.
+        let mut p = env(&[]);
+        p.programs = vec!["google-chrome-stable".into()];
+        assert_eq!(pad_browser(&plan(get("xcloud").unwrap(), None, &p).unwrap()), None);
+    }
+
+    #[test]
+    fn reads_flatpak_overrides_for_udev() {
+        assert!(!has_udev(""));
+        // What `flatpak override --user --filesystem=/run/udev:ro com.google.Chrome` writes.
+        assert!(has_udev("[Context]\nfilesystems=/run/udev:ro;\n"));
+        assert!(has_udev("[Context]\nsockets=wayland;\nfilesystems=xdg-download;/run/udev:ro;\n\n[Environment]\nA=1\n"));
+        assert!(!has_udev("[Context]\nfilesystems=xdg-download;!/run/udev;\n"));
+        // Only the [Context] group counts.
+        assert!(!has_udev("[Environment]\nfilesystems=/run/udev:ro;\n"));
     }
 
     #[test]

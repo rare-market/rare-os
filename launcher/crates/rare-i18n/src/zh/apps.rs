@@ -80,7 +80,7 @@ translate! { apps {
     about_spotify: "音乐和播客。玩游戏时音乐会继续播放，Rare 菜单和快捷设置中有播放、暂停和跳过。",
     about_twitch: "直播和聊天。玩游戏时直播会继续播放，可在 Rare 菜单和快捷设置中暂停。",
     about_discord: "与好友和服务器进行语音和文字聊天。",
-    about_xcloud: "从云端串流的 Xbox 游戏。只需登录一次 Microsoft 账户，手柄操作与 Xbox 相同。按 Rare 键打开 Rare 菜单，按住视图键打开 Xbox 自己的菜单。",
+    about_xcloud: "从云端串流的 Xbox 游戏。在 Google Chrome 中运行，它支持 Xbox 串流所需的视频格式。只需登录一次 Microsoft 账户，手柄操作与 Xbox 相同。按 Rare 键打开 Rare 菜单。",
     plan_xcloud: "游玩需要包含云游戏的 Game Pass 方案。Fortnite 等免费游戏只需 Microsoft 账户。",
     about_geforcenow: "从 NVIDIA 服务器串流 Steam、Epic 和其他商店中已拥有的 PC 游戏。只需登录一次 NVIDIA 账户，并在其中关联商店。按 Rare 键打开 Rare 菜单，按住视图键打开 GeForce NOW 自己的菜单。",
     plan_geforcenow: "免费方案有广告和排队，每次游玩限一小时。付费方案没有这些限制。还需要在已关联的商店中拥有该游戏。",

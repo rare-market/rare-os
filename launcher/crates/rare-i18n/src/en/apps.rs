@@ -131,7 +131,7 @@ strings! {
     about_spotify: "Music and podcasts. Music keeps playing while you play a game, and the Rare menu and Quick settings have play, pause and skip.",
     about_twitch: "Live streams and chat. A stream keeps playing while you play a game, and the Rare menu and Quick settings can pause it.",
     about_discord: "Voice and text chat with your friends and servers.",
-    about_xcloud: "Xbox games streamed from the cloud. Sign in with your Microsoft account once; the controller works as on an Xbox. The Rare button opens Rare's menu; hold View for Xbox's own menu.",
+    about_xcloud: "Xbox games streamed from the cloud. Plays in Google Chrome, which has the video format Xbox streams need. Sign in with your Microsoft account once; the controller works as on an Xbox. The Rare button opens Rare's menu.",
     plan_xcloud: "Playing needs a Game Pass plan with cloud gaming. Free-to-play games like Fortnite only need a Microsoft account.",
     about_geforcenow: "Your PC games from Steam, Epic and other stores, streamed from NVIDIA's servers. Sign in with your NVIDIA account once and link your stores there. The Rare button opens Rare's menu; hold View for GeForce NOW's own menu.",
     plan_geforcenow: "The free plan has ads, a queue and one-hour sessions. Paid plans remove them. You also need to own the game in your linked store.",

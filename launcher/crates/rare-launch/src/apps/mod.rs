@@ -16,7 +16,7 @@ pub mod front;
 pub mod install;
 pub mod pointer;
 
-use catalog::{Controller, Env, Plan, WebOpts};
+use catalog::{Back, Controller, Env, Plan, WebOpts};
 use std::path::{Path, PathBuf};
 use rare_core::{host, Ctx, Error, Event};
 
@@ -83,17 +83,115 @@ fn webview_profile(app_id: &str, controller: Controller, wallet: bool, web: &Web
 }
 
 /// Opens one of a cloud app's games straight into its stream (a Library tile: Xbox Cloud Gaming or
-/// GeForce NOW at the game's deep link), in Rare's window with the app's sign-in. Runs as `run_id`.
+/// GeForce NOW at the game's deep link), where the app opens (Chrome for Xbox Cloud Gaming, Rare's
+/// window for GeForce NOW) with the app's sign-in. Runs as `run_id`.
 pub fn open_cloud(ctx: &Ctx, runner: &crate::launch::Runner, app_id: &str, run_id: &str, title: &str, url: &str) -> Result<(), Error> {
     let entry = catalog::get(app_id).ok_or("Unknown app")?;
-    let Plan::Webview { controller, wallet, web, .. } = catalog::plan(entry, Some(0), &env())? else {
-        return Err(Error::new(format!("{} games open in Rare's window", entry.name)));
-    };
-    ctx.host.open_web_window(run_id, title, url, Some(webview_profile(app_id, controller, wallet, &web)))?;
-    runner.track_window(run_id, rare_core::WEB_WINDOW);
-    front::set_pointer(run_id, None);
+    let plan = catalog::plan_at(entry, url, &env())?;
+    let pad_browser = catalog::pad_browser(&plan);
+    match plan {
+        Plan::Webview { url, controller, wallet, web } => {
+            ctx.host.open_web_window(run_id, title, &url, Some(webview_profile(app_id, controller, wallet, &web)))?;
+            runner.track_window(run_id, rare_core::WEB_WINDOW);
+            front::set_pointer(run_id, None);
+        }
+        Plan::Spawn { program, args, controller, back } => {
+            spawn_app(ctx, runner, Spawn { app_id, run_id, name: title, program, args, controller, back, pad_browser })?;
+        }
+        _ => return Err(Error::new(format!("{} can't open its games here", entry.name))),
+    }
     front::to_front(run_id);
     Ok(())
+}
+
+/// A program to start for an app or one of its cloud games (`spawn_app`).
+struct Spawn<'a> {
+    app_id: &'a str,
+    run_id: &'a str,
+    name: &'a str,
+    program: String,
+    args: Vec<String>,
+    controller: Controller,
+    back: Back,
+    /// The Flatpak browser that reads the controller itself (catalog::pad_browser).
+    pad_browser: Option<&'static str>,
+}
+
+/// How long an open Chrome on the same profile gets to close before the next one starts anyway.
+const PROFILE_FREE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Starts an app's program as `run_id` and steps aside for it. A cloud app in Chrome has one
+/// profile for the app and its games (one sign-in), and Chrome runs one browser per profile, so
+/// what else is open on it closes first (Rare's window replaces its page the same way); the new
+/// one starts once that is gone, off the calling thread.
+fn spawn_app(ctx: &Ctx, runner: &crate::launch::Runner, s: Spawn) -> Result<(), Error> {
+    if let Some(b) = s.pad_browser {
+        ensure_udev(b);
+    }
+    if s.controller == Controller::Pointer {
+        pointer::prepare();
+    }
+    let pointer = (s.controller == Controller::Pointer).then_some(s.back);
+    let others: Vec<String> = runner.running().into_iter().filter(|r| r != s.run_id && cloud::shares_profile(s.app_id, r)).collect();
+    if others.is_empty() {
+        start(runner, s.run_id, s.name, &s.program, &s.args)?;
+        front::set_pointer(s.run_id, pointer);
+        step_aside(ctx);
+        return Ok(());
+    }
+    // In front from now (the caller's to_front) though the runner lists it only once it starts.
+    front::starting(s.run_id, true);
+    front::set_pointer(s.run_id, pointer);
+    for o in &others {
+        let _ = runner.quit(ctx, o);
+    }
+    let (ctx, runner) = (ctx.clone(), runner.clone());
+    let (run_id, name, program, args) = (s.run_id.to_string(), s.name.to_string(), s.program, s.args);
+    std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < PROFILE_FREE && runner.running().iter().any(|r| others.contains(r)) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let started = start(&runner, &run_id, &name, &program, &args);
+        front::starting(&run_id, false);
+        match started {
+            Ok(()) if front::front_run().as_deref() == Some(run_id.as_str()) => step_aside(&ctx),
+            Ok(()) => {}
+            Err(e) => {
+                host::global().log(&format!("[apps] {e}"));
+                ctx.send(Event::LaunchFailed(rare_core::events::LaunchFailed { id: run_id.clone(), reason: "quick", code: None }));
+                if front::front_run().as_deref() == Some(run_id.as_str()) {
+                    front::to_launcher();
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+fn start(runner: &crate::launch::Runner, run_id: &str, name: &str, program: &str, args: &[String]) -> Result<(), String> {
+    let (mut cmd, unit) = crate::launch::host_command_unit(program, args, run_id);
+    let child = cmd.spawn().map_err(|err| format!("Could not open {name}: {err}"))?;
+    runner.track_child(run_id, child, unit);
+    Ok(())
+}
+
+/// Lets a Flatpak browser read udev's device database (catalog::UDEV_OVERRIDE) before it starts,
+/// in the player's own overrides and for that browser only, so Chrome lists the controller to the
+/// page's Gamepad API. Once: an override already there (the player's or the image's) is kept.
+fn ensure_udev(flatpak: &str) {
+    let files = [dirs::data_dir().map(|d| d.join("flatpak/overrides").join(flatpak)), Some(Path::new("/var/lib/flatpak/overrides").join(flatpak))];
+    if files.iter().flatten().filter_map(|f| std::fs::read_to_string(f).ok()).any(|s| catalog::has_udev(&s)) {
+        return;
+    }
+    let mut cmd = std::process::Command::new("flatpak");
+    cmd.args(["override", "--user", catalog::UDEV_OVERRIDE, flatpak]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    crate::launch::host_env(&mut cmd);
+    match cmd.status() {
+        Ok(st) if st.success() => host::global().log(&format!("[apps] {flatpak}: {} for the controller", catalog::UDEV_OVERRIDE)),
+        Ok(st) => host::global().log(&format!("[apps] {flatpak}: flatpak override failed ({st}); the page may not see the controller")),
+        Err(e) => host::global().log(&format!("[apps] {flatpak}: flatpak override: {e}")),
+    }
 }
 
 /// Opens an app (with way `way`, or its default). Returns what it opened in.
@@ -101,6 +199,7 @@ pub fn open(ctx: &Ctx, runner: &crate::launch::Runner, id: &str, way: Option<usi
     let entry = catalog::get(id).ok_or("Unknown app")?;
     let e = env();
     let plan = catalog::plan(entry, way, &e)?;
+    let pad_browser = catalog::pad_browser(&plan);
     let run_id = catalog::run_id(id);
     let label = way.and_then(|i| entry.ways.get(i)).map(|w| w.label.clone()).or_else(|| catalog::status(entry, &e).opens_in).unwrap_or_default();
     // Opening again while it runs just brings it back.
@@ -128,14 +227,7 @@ pub fn open(ctx: &Ctx, runner: &crate::launch::Runner, id: &str, way: Option<usi
             step_aside(ctx);
         }
         Plan::Spawn { program, args, controller, back } => {
-            if controller == Controller::Pointer {
-                pointer::prepare();
-            }
-            let (mut cmd, unit) = crate::launch::host_command_unit(&program, &args, &run_id);
-            let child = cmd.spawn().map_err(|err| format!("Could not open {}: {err}", entry.name))?;
-            runner.track_child(&run_id, child, unit);
-            front::set_pointer(&run_id, (controller == Controller::Pointer).then_some(back));
-            step_aside(ctx);
+            spawn_app(ctx, runner, Spawn { app_id: id, run_id: &run_id, name: &entry.name, program, args, controller, back, pad_browser })?;
         }
     }
     front::to_front(&run_id);

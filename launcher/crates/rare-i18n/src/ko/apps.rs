@@ -80,7 +80,7 @@ translate! { apps {
     about_spotify: "음악과 팟캐스트. 게임 중에도 음악이 계속 재생되며, Rare 메뉴와 빠른 설정에서 재생, 일시정지, 건너뛰기를 할 수 있습니다.",
     about_twitch: "라이브 방송과 채팅. 게임 중에도 방송이 계속 재생되며, Rare 메뉴와 빠른 설정에서 일시정지할 수 있습니다.",
     about_discord: "친구 및 서버와 음성, 텍스트 채팅.",
-    about_xcloud: "클라우드에서 스트리밍하는 Xbox 게임. Microsoft 계정으로 한 번만 로그인하면 컨트롤러를 Xbox와 똑같이 쓸 수 있습니다. Rare 버튼은 Rare 메뉴를 열고, 보기 버튼을 길게 누르면 Xbox 메뉴가 열립니다.",
+    about_xcloud: "클라우드에서 스트리밍하는 Xbox 게임. Xbox 스트리밍에 필요한 영상 형식을 지원하는 Google Chrome에서 실행됩니다. Microsoft 계정으로 한 번만 로그인하면 컨트롤러를 Xbox와 똑같이 쓸 수 있습니다. Rare 버튼은 Rare 메뉴를 엽니다.",
     plan_xcloud: "플레이하려면 클라우드 게임이 포함된 Game Pass 요금제가 필요합니다. Fortnite 같은 무료 게임은 Microsoft 계정만 있으면 됩니다.",
     about_geforcenow: "Steam, Epic 등 스토어의 PC 게임을 NVIDIA 서버에서 스트리밍합니다. NVIDIA 계정으로 한 번 로그인하고 그곳에서 스토어를 연결하세요. Rare 버튼은 Rare 메뉴를 열고, 보기 버튼을 길게 누르면 GeForce NOW 메뉴가 열립니다.",
     plan_geforcenow: "무료 요금제에는 광고와 대기열이 있고 세션은 1시간입니다. 유료 요금제에는 이런 제한이 없습니다. 연결한 스토어에서 게임을 보유하고 있어야 합니다.",

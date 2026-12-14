@@ -39,13 +39,16 @@ struct State {
     steam: HashSet<String>,
     /// Steam games started that have no window yet: Rare keeps the screen for them.
     pending: HashSet<String>,
+    /// Runs about to start (an app waiting for the one before it on its Chrome profile to close):
+    /// not in the runner's list yet, but not gone either.
+    starting: HashSet<String>,
     /// The Steam game whose start waits for the player in Steam's UI, and since when.
     ask: Option<(String, Instant)>,
 }
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     static S: std::sync::OnceLock<Mutex<State>> = std::sync::OnceLock::new();
-    S.get_or_init(|| Mutex::new(State { front: None, pointer_apps: HashMap::new(), steam: HashSet::new(), pending: HashSet::new(), ask: None })).lock().unwrap_or_else(|e| e.into_inner())
+    S.get_or_init(|| Mutex::new(State { front: None, pointer_apps: HashMap::new(), steam: HashSet::new(), pending: HashSet::new(), starting: HashSet::new(), ask: None })).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Games the player set to be driven as a mouse (the Controls row on a game's page, kept by the
@@ -227,16 +230,30 @@ pub fn pointer_back() -> Option<Back> {
 /// Drops apps that ended; when the one in front ended, the launcher has the screen again.
 pub fn sync(running: &[String]) {
     let mut s = state();
-    s.pointer_apps.retain(|id, _| running.contains(id));
+    let starting = std::mem::take(&mut s.starting);
+    let live = |id: &String| running.contains(id) || starting.contains(id);
+    s.pointer_apps.retain(|id, _| live(id));
     s.pending.retain(|id| running.contains(id));
     if s.ask.as_ref().is_some_and(|(r, _)| !running.contains(r)) {
         s.ask = None;
     }
-    let gone = s.front.as_ref().is_some_and(|f| !running.contains(f));
+    let gone = s.front.as_ref().is_some_and(|f| !live(f));
+    s.starting = starting;
     if gone {
         s.front = None;
         drop(s);
         to_launcher();
+    }
+}
+
+/// `run_id` is about to start (`on`) or has started or failed (`!on`): until then `sync` keeps it
+/// as what has the screen although the runner does not list it yet.
+pub fn starting(run_id: &str, on: bool) {
+    let mut s = state();
+    if on {
+        s.starting.insert(run_id.to_string());
+    } else {
+        s.starting.remove(run_id);
     }
 }
 
@@ -276,6 +293,17 @@ mod tests {
         sync(&["steam:1".to_string()]);
         assert!(launcher_front());
         assert!(!pointer_active());
+        // A cloud game waiting for the app's Chrome to close: in front before the runner lists it.
+        starting("cloud:xbox:X1", true);
+        to_front("cloud:xbox:X1");
+        sync(&["steam:1".to_string()]);
+        assert_eq!(front_run().as_deref(), Some("cloud:xbox:X1"));
+        starting("cloud:xbox:X1", false);
+        sync(&["cloud:xbox:X1".to_string()]);
+        assert_eq!(front_run().as_deref(), Some("cloud:xbox:X1"));
+        // It never started: the launcher has the screen again.
+        sync(&[]);
+        assert!(launcher_front());
     }
 
     #[test]

@@ -222,6 +222,17 @@ pub fn gfn_url(g: &GfnGame) -> String {
     format!("https://play.geforcenow.com/mall/#/deeplink?game-id={}", g.id)
 }
 
+/// Whether `run` is the app `app_id` or one of its cloud games: they share the app's sign-in (its
+/// webview storage, or its Chrome profile, which only one Chrome can have open at a time).
+pub fn shares_profile(app_id: &str, run: &str) -> bool {
+    let tiles = match app_id {
+        XBOX_APP => "cloud:xbox:",
+        GFN_APP => "cloud:gfn:",
+        _ => return false,
+    };
+    run.strip_prefix("app:") == Some(app_id) || run.starts_with(tiles)
+}
+
 fn steam_art(appid: u32) -> Art {
     let cdn = format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}");
     Art { cover: vec![format!("{cdn}/library_600x900.jpg")], hero: vec![format!("{cdn}/library_hero.jpg")], logo: vec![format!("{cdn}/logo.png")], header: vec![format!("{cdn}/header.jpg")], icon: vec![] }
@@ -300,6 +311,17 @@ mod tests {
         assert_eq!(g.title, "Halo Infinite: Campaign");
         assert_eq!(g.cover.as_deref(), Some("https://store-images.s-microsoft.com/image/apps.1.p?w=600"));
         assert_eq!(xbox_url(&g), "https://www.xbox.com/en-US/play/launch/halo-infinite-campaign/9NPDN9R45JX4");
+    }
+
+    #[test]
+    fn games_share_their_apps_profile() {
+        assert!(shares_profile(XBOX_APP, "app:xcloud"));
+        assert!(shares_profile(XBOX_APP, "cloud:xbox:9NPDN9R45JX4"));
+        assert!(shares_profile(GFN_APP, "cloud:gfn:1"));
+        for other in ["app:netflix", "app:geforcenow", "cloud:gfn:1", "steam:1", "app:xcloudx"] {
+            assert!(!shares_profile(XBOX_APP, other), "{other}");
+        }
+        assert!(!shares_profile("netflix", "app:netflix"), "only cloud apps have games on their profile");
     }
 
     #[test]

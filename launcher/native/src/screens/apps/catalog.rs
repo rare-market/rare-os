@@ -223,7 +223,7 @@ struct Browser {
     drm: bool,
 }
 
-/// Browsers, best first (native BROWSERS). drm: has Widevine.
+/// Browsers, best first (native BROWSERS). drm: has Widevine and H.264 for WebRTC.
 const BROWSERS: [Browser; 4] = [
     Browser { name: "Google Chrome", flatpak: "com.google.Chrome", drm: true },
     Browser { name: "Microsoft Edge", flatpak: "com.microsoft.Edge", drm: true },
@@ -446,6 +446,14 @@ mod tests {
         // X opens in Rare; Chrome becomes a second way once installed.
         assert!(status_for(get("x"), &[], true).other_ways.is_empty());
         assert_eq!(status_for(get("x"), &["com.google.Chrome"], true).other_ways, vec![1]);
+        // Xbox Cloud Gaming streams in Chrome (H.264, which Rare's window can't play), reading the
+        // pad itself; Chromium is not enough. GeForce NOW stays in Rare's window.
+        let x = status_for(get("xcloud"), &["org.chromium.Chromium"], true);
+        assert_eq!((x.way, x.offer.map(|o| o.flatpak)), (None, Some("com.google.Chrome".to_string())));
+        let x = status_for(get("xcloud"), &["com.google.Chrome"], true);
+        assert_eq!((x.way, x.opens_in.as_deref(), x.controller, x.offer), (Some(0), Some("Google Chrome"), Some(Controller::Gamepad), None));
+        let g = status_for(get("geforcenow"), &[], true);
+        assert_eq!((g.way, g.opens_in.as_deref(), g.controller), (Some(0), Some("Rare"), Some(Controller::Gamepad)));
         // Battle.net: Rare installs it (no Flatpak, no command), then it opens with the pad as a mouse.
         let b = status_for(get("battlenet"), &[], true);
         assert_eq!((b.way, b.offer), (None, Some(Offer { flatpak: BATTLENET.into(), name: "Battle.net".into(), command: String::new() })));

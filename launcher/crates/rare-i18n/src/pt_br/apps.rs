@@ -80,7 +80,7 @@ translate! { apps {
     about_spotify: "Músicas e podcasts. A música continua tocando enquanto você joga, e o menu do Rare e as configurações rápidas têm reproduzir, pausar e pular.",
     about_twitch: "Transmissões ao vivo e chat. A transmissão continua enquanto você joga, e dá para pausar pelo menu do Rare e pelas configurações rápidas.",
     about_discord: "Chat de voz e texto com seus amigos e servidores.",
-    about_xcloud: "Jogos de Xbox transmitidos da nuvem. Entre uma vez com sua conta Microsoft; o controle funciona como em um Xbox. O botão Rare abre o menu do Rare; segure View para o menu do próprio Xbox.",
+    about_xcloud: "Jogos de Xbox transmitidos da nuvem. Roda no Google Chrome, que tem o formato de vídeo que o streaming do Xbox exige. Entre uma vez com sua conta Microsoft; o controle funciona como em um Xbox. O botão Rare abre o menu do Rare.",
     plan_xcloud: "Para jogar, é preciso um plano Game Pass com jogos na nuvem. Jogos gratuitos como Fortnite só precisam de uma conta Microsoft.",
     about_geforcenow: "Seus jogos de PC da Steam, Epic e outras lojas, transmitidos dos servidores da NVIDIA. Entre uma vez com sua conta NVIDIA e vincule suas lojas lá. O botão Rare abre o menu do Rare; segure View para o menu do próprio GeForce NOW.",
     plan_geforcenow: "O plano gratuito tem anúncios, fila e sessões de uma hora. Os planos pagos removem isso. Você também precisa ter o jogo na loja vinculada.",

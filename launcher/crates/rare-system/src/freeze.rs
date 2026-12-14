@@ -19,8 +19,8 @@
 //!   under the reaper, so it is stopped together.
 //! - **SIGSTOP of the process tree** for anything else (Heroic games, programs without a scope).
 //!
-//! What is never frozen: Steam itself or its UI, a stream (the game runs on the PC; freezing
-//! Moonlight drops the session), and web games in Rare's own window (that WebKit process is
+//! What is never frozen: Steam itself or its UI, a stream (the game runs on the PC or in the
+//! cloud; freezing Moonlight, or Chrome with an Xbox Cloud Gaming game, drops the session), and web games in Rare's own window (that WebKit process is
 //! Rare's, it carries wallet approvals, and every Sui web game holds a live session). The per-game
 //! switch "Keep running in the background" (`decide`) covers the rest, with these defaults:
 //!
@@ -211,7 +211,7 @@ pub enum Kind {
     WebChrome,
     /// An app from the apps catalog (app:<id>).
     App,
-    /// A game streamed from a PC (stream:<pc>:<app>).
+    /// A game streamed from a PC (stream:<pc>:<app>), or a cloud game in Chrome (cloud:xbox:<id>).
     Stream,
     /// Steam's own UI.
     Steam,
@@ -220,7 +220,7 @@ pub enum Kind {
 pub fn kind(run: &str, target: Option<&Target>) -> Kind {
     if matches!(target, Some(Target::SteamUi)) || run == "app:steam" {
         Kind::Steam
-    } else if run.starts_with("stream:") {
+    } else if run.starts_with("stream:") || (run.starts_with("cloud:") && matches!(target, Some(Target::Child { .. }))) {
         Kind::Stream
     } else if run.starts_with("app:") {
         Kind::App
@@ -808,6 +808,10 @@ mod tests {
     #[test]
     fn kinds() {
         assert_eq!(kind("stream:abc:1", None), Kind::Stream);
+        // A cloud game in Chrome is a program Rare started, but freezing it ends the stream.
+        assert_eq!(kind("cloud:xbox:9NPDN9R45JX4", Some(&Target::Child { pid: 1, unit: None })), Kind::Stream);
+        // In Rare's window (GeForce NOW) it was never freezable and stays as it was.
+        assert_eq!(kind("cloud:gfn:1", Some(&Target::Window)), Kind::Game);
         assert_eq!(kind("app:steam", Some(&Target::SteamUi)), Kind::Steam);
         assert_eq!(kind("app:steam", None), Kind::Steam);
         assert_eq!(kind("app:telegram", Some(&Target::Child { pid: 1, unit: None })), Kind::App);
