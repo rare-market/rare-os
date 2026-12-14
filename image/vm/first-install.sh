@@ -52,14 +52,22 @@ case "${1:-}" in
         podman load -i "$archive" | tee "$out/load.txt"
         img="$(sed -n 's/^Loaded image: //p' "$out/load.txt" | tail -1)"
         # The installed system follows the ref the ISO is built from (bib's %post bootc switch), so
-        # build from the one devices follow, as a real ISO must.
+        # build from the one devices follow, as a real ISO must. As installer.yml does: the builder takes the
+        # installer's packages from a copy of the image with Fedora's repo files in /etc/yum.repos.d, and
+        # set-payload.sh then puts the image itself (from the archive) in the ISO.
         ref="${WALK_REF:-ghcr.io/rare-market/rare-os:stable}"
-        podman tag "$img" "$ref"
-        podman run --rm --privileged --pull=newer --security-opt label=type:unconfined_t \
+        printf 'FROM %s\nRUN cp /usr/share/dnf5/repos.d/fedora.repo /usr/share/dnf5/repos.d/fedora-updates.repo /etc/yum.repos.d/\n' "$img" \
+            | podman build --pull=never -t "$ref" -f - "$out"
+        # the builder installer.yml pins (BIB_IMAGE: why there)
+        podman run --rm --privileged --pull=missing --security-opt label=type:unconfined_t \
             -v "$cfg:/config.toml:ro" -v "$out:/output" -v "$(podman info --format '{{.Store.GraphRoot}}'):/var/lib/containers/storage" \
-            quay.io/centos-bootc/bootc-image-builder:latest --type anaconda-iso --rootfs btrfs --use-librepo=True "$ref"
-        bash "$REPO/image/installer/finish-iso.sh" "$out/bootiso/install.iso" "$out/rare-os-installer.iso"
-        rm -f "$out/bootiso/install.iso"
+            "${BIB_IMAGE:-quay.io/centos-bootc/bootc-image-builder@sha256:dab86ee6b46dcade411b37f4e70b07d93b6a06da0dbfec6fe89247a220e0d9f8}" --type anaconda-iso --rootfs btrfs --use-librepo=True "$ref"
+        rm -rf "$out/payload"
+        skopeo copy --preserve-digests "oci-archive:$archive" "oci:$out/payload:stable"
+        bash "$REPO/image/installer/set-payload.sh" "$out/bootiso/install.iso" "$out/payload" "$out/payload.iso"
+        rm -rf "$out/bootiso" "$out/payload"
+        bash "$REPO/image/installer/finish-iso.sh" "$out/payload.iso" "$out/rare-os-installer.iso"
+        rm -f "$out/payload.iso"
         ;;
     install)
         iso="$2"; export RARE_VM_RES="${3:-1920x1200}" RARE_VM_ISO="$iso"

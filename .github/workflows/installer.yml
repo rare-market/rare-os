@@ -31,6 +31,12 @@ env:
   WORK: /mnt/rare-iso
   # The published image as an OCI layout, on the root disk (the larger one is busy with the build).
   PAYLOAD: /home/runner/rare-payload
+  # bootc-image-builder, pinned (the 2026-11-09 build, image-builder 87). From image-builder 89 on, the
+  # anaconda-iso installer's packages come only from repo files built into the builder, looked up as
+  # <os-release ID>-<VERSION_ID>; Rare OS keeps its base's ID (bazzite), so :latest fails with "requested
+  # repository not found: for distribution bazzite-45". This build still takes them from the image's
+  # /etc/yum.repos.d (Fedora's repo files, GPG-checked, added below). image/vm/first-install.sh uses the same pin.
+  BIB_IMAGE: quay.io/centos-bootc/bootc-image-builder@sha256:dab86ee6b46dcade411b37f4e70b07d93b6a06da0dbfec6fe89247a220e0d9f8
 
 jobs:
   iso:
@@ -93,10 +99,10 @@ jobs:
 
       - name: Build the installer ISO
         run: |
-          sudo podman run --rm --privileged --pull=newer --security-opt label=type:unconfined_t \
+          sudo podman run --rm --privileged --pull=missing --security-opt label=type:unconfined_t \
             -v "$PWD/image/installer/config.toml:/config.toml:ro" -v "$WORK:/output" \
             -v "$STORAGE:/var/lib/containers/storage" \
-            quay.io/centos-bootc/bootc-image-builder:latest \
+            "$BIB_IMAGE" \
             --type anaconda-iso --rootfs btrfs --use-librepo=True "$REGISTRY_IMAGE:stable"
           sudo image/installer/set-payload.sh "$WORK/bootiso/install.iso" "$PAYLOAD" "$WORK/payload.iso"
           sudo rm -rf "$WORK/bootiso" "$WORK/manifest-anaconda-iso.json" "$PAYLOAD"

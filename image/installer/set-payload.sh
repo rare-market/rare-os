@@ -3,7 +3,7 @@
 # in place of the one bootc-image-builder wrote. The installer's kickstart installs from that
 # directory (ostreecontainer --url=/run/install/repo/container --transport=oci).
 #
-# Why: bootc-image-builder takes the installer's packages from the payload's /etc/yum.repos.d, and
+# Why: bootc-image-builder (the build installer.yml pins) takes the installer's packages from the payload's /etc/yum.repos.d, and
 # Fedora 45 moved its repo files to /usr/share/dnf5/repos.d, so the ISO is built from a copy of the
 # image with the repo files added there; this puts the published image back, byte for byte (copied
 # from the registry with its digests, so the installed system is exactly the published image).
