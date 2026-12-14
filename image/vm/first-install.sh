@@ -71,12 +71,6 @@ case "${1:-}" in
         # The installer reboots by itself; the ISO stays in the drive but the disk boots first after it.
         while :; do
             n=$((n + 1)); python3 "$HERE/walk.py" shot "install-$(printf %03d $n)" >/dev/null || true
-            # The stick opens Rare Rescue first and waits for a pad: pick "Erase and install" (item 7: down x6, A, hold A)
-            # about once a minute for the first 15 minutes. Keys sent before the menu is up are lost, and once the
-            # installer's countdown has started nothing reads them.
-            if (( n % 20 == 0 && n <= 300 )); then
-                python3 "$HERE/vpad.py" send "$WALK_PAD" down wait:0.4 down wait:0.4 down wait:0.4 down wait:0.4 down wait:0.4 down wait:0.4 a wait:3 hold:a:3.5 2>/dev/null || true
-            fi
             echo "install-$(printf %03d $n) $(( $(date +%s) - t0 ))" >> "$WALK_OUT/install-times.txt"
             # The installer's own sshd answers on the vsock too (and refuses the key): ask only now and then.
             if (( n % 10 == 0 )) && timeout 12 $H ssh --timeout 10 --cmd 'grep -q "^NAME=\"Rare OS\"" /etc/os-release && ! test -d /run/install && echo INSTALLED' 2>/dev/null | grep -q INSTALLED; then break; fi

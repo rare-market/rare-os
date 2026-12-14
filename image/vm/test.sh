@@ -17,9 +17,10 @@
 #   image/vm/test.sh usbiso   the USB installer ISO (RARE_ISO) as an owner uses it: written to a USB
 #                             stick, a blank (or Windows) NVMe drive, a USB drive and an SD card that
 #                             must stay untouched; install, restart, boot without the stick (usbiso())
-#   image/vm/test.sh rescue   the Rare Rescue menu on the installer stick (RARE_ISO), driven with a virtual pad against
-#                             broken drives: previous version, stuck update, missing GRUB, GameOS -> Rare OS keeping
-#                             files, refusals, a report on a FAT USB drive, 10 minutes idle (rescue())
+#   image/vm/test.sh rescue   the Rare Rescue menu on the installer stick (RARE_ISO, its "Rare Rescue" boot entry),
+#                             driven with a virtual pad against broken drives: previous version, stuck update, missing
+#                             GRUB, GameOS -> Rare OS keeping files, refusals, a report on a FAT USB drive, 10 minutes
+#                             idle, the pad driver under Secure Boot (rescue())
 #
 # Env: IMAGE (default localhost/rare-os:test), WORK (disks, default /var/tmp/rare-vm),
 #      STORAGE (host container storage, default /var/lib/containers/storage),
@@ -63,21 +64,6 @@ to_guest() {
     [[ -n "${RARE_VM_VSOCK:-}" ]] && { via=(-o "ProxyCommand=socat - VSOCK-CONNECT:$RARE_VM_VSOCK:22"); host=root@vm; }
     scp -i "$RARE_VM_KEY" "${via[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$1" "$host:$2"
 }
-
-# The installer stick opens Rare Rescue first (image/installer/rescue), which waits for a pad or keyboard. Tests
-# that run the erase-and-install flow press "Erase and install" on a virtual pad (vpad.py): down x6, A, then hold A.
-# The sequence is sent now and then until the installer's own countdown has taken over (keys sent before the menu is
-# up are lost, and once it is gone nothing reads them), and it can only reach item 7 with all six presses.
-ERASE_PAD="${ERASE_PAD:-$WORK/erase-pad.sock}"
-menu_pad_up() {
-    rm -f "$ERASE_PAD"
-    nohup python3 "$HERE/vpad.py" serve "$ERASE_PAD" > "$WORK/erase-pad.dev" 2> "$WORK/erase-pad.log" &
-    for _ in $(seq 1 50); do [[ -S "$ERASE_PAD" ]] && break; sleep 0.1; done
-    export RARE_VM_PAD; RARE_VM_PAD="$(head -1 "$WORK/erase-pad.dev")"
-    [[ -e "$RARE_VM_PAD" ]] || { echo "no virtual pad (needs root and /dev/uinput)"; return 1; }
-}
-menu_pad_erase() { python3 "$HERE/vpad.py" send "$ERASE_PAD" down wait:0.4 down wait:0.4 down wait:0.4 down wait:0.4 down wait:0.4 down wait:0.4 a wait:3 hold:a:3.5 2>/dev/null || true; }
-menu_pad_down() { python3 "$HERE/vpad.py" send "$ERASE_PAD" quit 2>/dev/null || true; unset RARE_VM_PAD; }
 
 install_disk() { # image disk-file size filesystem
     local img="$1" disk="$2" size="$3" fs="$4"
@@ -477,14 +463,11 @@ usbiso() {
     # (QEMU's boot order outranks the firmware's): QEMU stops at the restart instead.
     [[ "${RARE_VM_ISO_FIRST:-0}" == 1 ]] && export RARE_VM_NO_REBOOT=1
     $H stop
-    menu_pad_up || { check "virtual pad" 0; return 1; }
     python3 -c "import sys; sys.path.insert(0, '$HERE'); import harness; harness.start('$nvme')"
     t0=$(date +%s); n=0
     local installed=0
     while :; do
         n=$((n + 1)); $H shot --out "$OUT/$name-1-install-$(printf %03d $n).png" >/dev/null 2>&1 || true
-        # Rare Rescue's menu first: pick "Erase and install" (item 7) every ~minute for the first 15 minutes
-        (( n % 12 == 0 && n <= 180 )) && menu_pad_erase
         if ! python3 -c "import sys; sys.path.insert(0, '$HERE'); import harness; sys.exit(0 if harness.running() else 1)"; then
             echo "QEMU stopped at the installer's restart after $(( $(date +%s) - t0 )) s"; installed=2; break
         fi
@@ -545,8 +528,9 @@ usbiso() {
 }
 
 # Rare Rescue (the menu on the installer stick, image/installer/rescue/): each scenario builds a broken
-# internal NVMe drive, boots the stick (RARE_ISO) from the firmware's boot menu position, drives the
-# menu with a virtual pad (vpad.py), stops the VM, boots the drive WITHOUT the stick and checks it.
+# internal NVMe drive, boots the stick (RARE_ISO) from the firmware's boot menu position, picks its "Rare Rescue"
+# boot entry (grub_rescue), drives the menu with a virtual pad (vpad.py), stops the VM, boots the drive WITHOUT
+# the stick and checks it. (usbiso checks that the default entry installs with no input, as before.)
 #   1 previous  stock fedora-bootc:43 + a second deployment that never boots -> option 2 -> the first one boots
 #   2 stuck     junk in /ostree/repo/tmp, a pending deployment, boot_counter=1 -> option 3 -> boots, all gone
 #   3 grub      EFI/fedora/grubx64.efi deleted -> option 4 -> the file is back, the system boots
@@ -555,6 +539,8 @@ usbiso() {
 #   5 refuse    an empty drive and a drive without ostree -> options 2-5 -> not one byte of any disk changed
 #   6 report    option 6 with a FAT USB drive attached -> rescue-report-*.txt on it with the expected sections
 #   7 idle      the menu with no input for RESCUE_IDLE seconds (default 600) -> every disk byte for byte the same
+#   8 secureboot as 6 with Secure Boot on (OVMF with Microsoft's keys): the rescue entry starts, and the report says
+#               the pad driver (xpad, from the stick) loaded with a signature the kernel accepted (no taint)
 # Env: RARE_ISO (the installer ISO, required; it also carries the Rare OS image option 5 deploys),
 #      RESCUE_ONLY ("1 3 7": run only these), RESCUE_DISK_GB (default 24; scenario 4 uses 48),
 #      RESCUE_BOOT_WAIT (s until the stick shows its menu, default 240), RESCUE_ACT_WAIT (s an option gets,
@@ -564,11 +550,10 @@ usbiso() {
 #      with to-filesystem, where to-disk's loopback refuses), RESCUE_BASE_DISK (a raw disk to start from instead, for example
 #      the drive `usbiso` installed with KEEP_DISK=1: Rare OS's own layout).
 # The key sequences are in menu_do and the CONFIRM/BACK variables: if the menu's flow changes, adjust there.
-# Not run in the environment this was written in (no QEMU or podman): treat the first run as the test of the test.
 rescue() {
     use_vsock
     local iso="${RARE_ISO:?set RARE_ISO to rare-os-installer.iso}" base="${RESCUE_BASE:-quay.io/fedora/fedora-bootc:43}"
-    local gb="${RESCUE_DISK_GB:-24}" ok=0 want="${RESCUE_ONLY:-1 2 3 4 5 6 7}" layout="${RESCUE_LAYOUT:-stock}"
+    local gb="${RESCUE_DISK_GB:-24}" ok=0 want="${RESCUE_ONLY:-1 2 3 4 5 6 7 8}" layout="${RESCUE_LAYOUT:-stock}"
     local disk="$WORK/rescue-disk.raw" usb="$WORK/rescue-usb.raw" sd="$WORK/rescue-sd.raw" pad="$WORK/rescue-pad.sock"
     local CONFIRM="hold:a:3.5" BACK="a" # the confirmation (hold A) and the key that leaves a finished option
     local boot_wait="${RESCUE_BOOT_WAIT:-240}" act_wait="${RESCUE_ACT_WAIT:-180}" switch_wait="${RESCUE_SWITCH_WAIT:-2400}"
@@ -600,7 +585,31 @@ rescue() {
     }
 
     # --- the stick, and a drive without it ---
-    stick_on() { export RARE_VM_ISO="$iso" RARE_VM_ISO_BUS=usb RARE_VM_ISO_FIRST=1 RARE_VM_NO_REBOOT=1; }
+    # grub_rescue NAME: picks the stick's "Rare Rescue" boot entry. GRUB's menu is hidden for 2 s and F4 shows it (the
+    # firmware ignores F4, where Esc could open its setup), so F4 goes in every half second for RESCUE_GRUB_KEYS
+    # seconds (default 25) from the start; then a screenshot of GRUB's menu, Down, Enter.
+    grub_rescue() {
+        python3 - "$HERE" "${RESCUE_GRUB_KEYS:-25}" "$OUT/rescue-$1-0-grub.png" <<'PY'
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import harness
+def key(k):
+    for _ in range(40):
+        try:
+            q = harness.qmp(); q.cmd("send-key", keys=[{"type": "qcode", "data": k}]); q.close(); return
+        except Exception:
+            time.sleep(0.25)
+end = time.time() + float(sys.argv[2])
+while time.time() < end:
+    key("f4"); time.sleep(0.5)
+harness.screenshot(sys.argv[3])
+key("down"); time.sleep(0.5); key("ret")
+PY
+    }
+    stick_on() { # (OVMF's Secure Boot firmware resets once on its first start: no -no-reboot then)
+        export RARE_VM_ISO="$iso" RARE_VM_ISO_BUS=usb RARE_VM_ISO_FIRST=1
+        [[ "${RARE_VM_SECUREBOOT:-0}" == 1 ]] || export RARE_VM_NO_REBOOT=1
+    }
     stick_off() { unset RARE_VM_ISO RARE_VM_ISO_BUS RARE_VM_ISO_FIRST RARE_VM_NO_REBOOT RARE_VM_USB_DISK RARE_VM_SD; }
     # stick_session NAME WAIT_SECONDS STEP...: boots the stick on $disk, waits for the menu, sends the steps,
     # waits WAIT_SECONDS for the option to finish, takes screenshots, stops the VM.
@@ -608,7 +617,7 @@ rescue() {
         local name="$1" wait_s="$2"; shift 2
         rm -f "$RARE_VM_STATE"/vars-*.fd
         $H stop; stick_on; pad_up || { ok=1; return 1; }
-        vm_start "$disk"
+        vm_start "$disk"; grub_rescue "$name"
         sleep "$boot_wait"; $H shot --out "$OUT/rescue-$name-1-menu.png" >/dev/null 2>&1 || true
         pad "$@" || ok=1
         sleep "$wait_s"; $H shot --out "$OUT/rescue-$name-2-done.png" >/dev/null 2>&1 || true
@@ -787,21 +796,31 @@ rescue() {
         echo "::endgroup::"
     fi
 
-    if wants 6; then
-        echo "::group::rescue 6: option 6 writes a report to a FAT USB drive"
+    # report_session NAME: option 6 to the FAT USB drive (the target pick-list has only it, then hold A), then the
+    # report from that drive in $OUT/rescue-NAME.txt (empty when there is none)
+    report_session() {
+        local lo rep
         base_disk "$gb"; small_disks
         export RARE_VM_USB_DISK="$usb"
-        # Option 6: the target pick-list (the USB drive is the only entry), then hold A.
-        stick_session report "$act_wait" down down down down down a wait:3 a wait:3 "$CONFIRM"
-        local lo rep
+        stick_session "$1" "$act_wait" down down down down down a wait:3 a wait:3 "$CONFIRM"
         lo="$(attach "$usb")"; mkdir -p "$WORK/mnt"; mount -o ro "${lo}p1" "$WORK/mnt"
-        rep="$(ls "$WORK"/mnt/rescue-report-*.txt 2>/dev/null | head -1)"
-        check "6 option 6: rescue-report-*.txt is on the USB drive" "$([[ -n "$rep" ]] && echo 1)"
-        for s in 'ostree admin status' 'grubenv' 'lsblk'; do
-            check "6 option 6: the report has \"$s\"" "$([[ -n "$rep" ]] && grep -q "$s" "$rep" && echo 1)"
-        done
-        [[ -n "$rep" ]] && cp "$rep" "$OUT/rescue-report-sample.txt"
+        rep="$(ls "$WORK"/mnt/rescue-report-*.txt 2>/dev/null | head -1 || true)" # (no report: a check fails, not the script)
+        if [[ -n "$rep" ]]; then cp "$rep" "$OUT/rescue-$1.txt"; else : >"$OUT/rescue-$1.txt"; fi
         umount "$WORK/mnt"; losetup -d "$lo"
+    }
+    # the pad driver from the stick loaded, and the kernel took its signature (an unsigned or wrongly signed module
+    # taints it: E)
+    pad_loaded() { grep -q "^pad driver: xpad loaded (taint: '')" "$1" && grep -qE "^pad driver: ff_memless (loaded \(taint: ''\)|is already there)" "$1" && echo 1; }
+
+    if wants 6; then
+        echo "::group::rescue 6: option 6 writes a report to a FAT USB drive"
+        report_session report
+        local rep="$OUT/rescue-report.txt"
+        check "6 option 6: rescue-report-*.txt is on the USB drive" "$([[ -s "$rep" ]] && echo 1)"
+        for s in 'ostree admin status' 'grubenv' 'lsblk'; do
+            check "6 option 6: the report has \"$s\"" "$(grep -q "$s" "$rep" && echo 1)"
+        done
+        check "6 the pad driver from the stick loaded" "$(pad_loaded "$rep")"
         echo "::endgroup::"
     fi
 
@@ -812,7 +831,7 @@ rescue() {
         b_d="$(whole "$disk")"; b_u="$(whole "$usb")"; b_s="$(whole "$sd")"
         export RARE_VM_USB_DISK="$usb" RARE_VM_SD="$sd"
         rm -f "$RARE_VM_STATE"/vars-*.fd; $H stop; stick_on; pad_up || ok=1
-        vm_start "$disk"
+        vm_start "$disk"; grub_rescue idle
         sleep "$boot_wait"; $H shot --out "$OUT/rescue-idle-1-menu.png" >/dev/null 2>&1 || true
         sleep "${RESCUE_IDLE:-600}"; $H shot --out "$OUT/rescue-idle-2-later.png" >/dev/null 2>&1 || true
         vm_running && check "7 idle: the stick is still showing the menu (VM still running)" 1 || check "7 idle: the stick is still showing the menu (VM still running)" 0
@@ -820,6 +839,18 @@ rescue() {
         check "7 idle: the internal drive is byte for byte the same" "$([[ "$(whole "$disk")" == "$b_d" ]] && echo 1)"
         check "7 idle: the USB drive is byte for byte the same" "$([[ "$(whole "$usb")" == "$b_u" ]] && echo 1)"
         check "7 idle: the SD card is byte for byte the same" "$([[ "$(whole "$sd")" == "$b_s" ]] && echo 1)"
+        echo "::endgroup::"
+    fi
+
+    if wants 8; then
+        echo "::group::rescue 8: Secure Boot on: the rescue entry starts and loads the pad driver"
+        export RARE_VM_SECUREBOOT=1
+        report_session sbreport
+        unset RARE_VM_SECUREBOOT
+        local rep="$OUT/rescue-sbreport.txt"
+        check "8 Secure Boot: the rescue entry started (report written)" "$([[ -s "$rep" ]] && echo 1)"
+        check "8 Secure Boot: on, with the kernel locked down" "$(grep -qE '^kernel .*; Secure Boot: on; lockdown: .*\[(integrity|confidentiality)\]' "$rep" && echo 1)"
+        check "8 Secure Boot: the pad driver from the stick loaded" "$(pad_loaded "$rep")"
         echo "::endgroup::"
     fi
 

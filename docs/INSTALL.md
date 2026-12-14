@@ -286,24 +286,19 @@ block the mass-storage class), so one of the apps above is needed.
 
 ### Install
 
-The stick opens in **Rare Rescue**, a repair menu, first; the erase-and-install is item 7 of it
-("Erase and install Rare OS"). See [RESCUE.md](RESCUE.md).
-
 1. Power off the handheld. Plug the stick into a USB-C port.
 2. Open the firmware boot menu and pick the USB stick (below).
-3. The Rare Rescue menu opens first and waits for you; with no input it changes nothing. Move to item 7,
-   **Erase and install Rare OS**, with the D-pad (or stick), press **A**, then **hold A for 3 seconds**
-   (on a USB keyboard: arrow keys, Enter, then hold Enter for 3 seconds; on a plain console keyboard
-   press Enter twice). The installer's own screen then names the internal drive it will erase, with a
-   20-second countdown. To cancel, hold the power button until the screen goes off; nothing is
-   written before the countdown ends. Otherwise it installs and restarts into Rare OS by itself
-   (about 10 minutes).
-
-   On a SuiPlay the built-in pad does not work in the installer environment yet (it lacks the pad's
-   driver): plug in a USB-C keyboard (see [RESCUE.md](RESCUE.md), "Not yet confirmed").
+3. One screen: it names the internal drive it will erase, with a 20-second countdown. To cancel,
+   hold the power button until the screen goes off; nothing is written before the countdown
+   ends. Otherwise it installs and restarts into Rare OS by itself (about 10 minutes).
 4. When Rare OS has started, unplug the stick. The installer puts Rare OS first in the firmware's
    boot order, so the restart goes to Rare OS even with the stick still in. If the installer
    screen comes back instead, hold the power button to turn off, unplug the stick, power on.
+
+**Rare Rescue** (repair without erasing) is a second entry in the stick's own boot menu, which
+stays hidden for 2 seconds: with a USB-C keyboard plugged in, tap `Esc` as the stick starts, then
+pick **Rare Rescue**. The stick brings the built-in pad's driver for that menu (not yet confirmed on a
+SuiPlay). See [RESCUE.md](RESCUE.md).
 
 The installer erases the whole internal drive. Games and files on it are gone; games on an SD
 card are kept and Rare Launcher picks them up. It only ever picks the internal drive: an NVMe

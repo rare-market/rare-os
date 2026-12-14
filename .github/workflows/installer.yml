@@ -56,7 +56,7 @@ jobs:
           echo 'set man-db/auto-update false' | sudo debconf-communicate >/dev/null 2>&1 || true
           sudo rm -f /var/lib/man-db/auto-update
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends skopeo xorriso mtools jq >/dev/null
+          sudo apt-get install -y -qq --no-install-recommends skopeo xorriso mtools jq rpm2cpio cpio file xz-utils zstd kmod >/dev/null
 
       - name: Pull the published image as a device would
         id: image
@@ -126,6 +126,18 @@ jobs:
           cat "$m"/*.ks | grep -q "bootc switch .*$REGISTRY_IMAGE:stable" || { echo "the installed system would not follow $REGISTRY_IMAGE:stable" >&2; exit 1; }
           for f in rescue.sh lib.sh input.py; do sudo test -s "$m/rescue/$f" || { echo "the ISO lacks rescue/$f" >&2; exit 1; }; done
           cat "$m"/*.ks | grep -q 'rescue/rescue.sh' || { echo "the ISO's kickstart does not start Rare Rescue" >&2; exit 1; }
+          # Rare Rescue only from its own boot entry; the default entry installs with no input, as before
+          cat "$m"/*.ks | grep -q '\*" rare.rescue "\*' || { echo "the ISO's kickstart opens Rare Rescue without its boot entry" >&2; exit 1; }
+          for cfg in EFI/BOOT/grub.cfg boot/grub2/grub.cfg; do
+            grep -q "^menuentry 'Rare Rescue'" "$m/$cfg" && grep -q 'quiet rhgb rare.rescue$' "$m/$cfg" \
+              || { echo "$cfg lacks the Rare Rescue entry" >&2; exit 1; }
+            [ "$(grep -m1 '^menuentry' "$m/$cfg")" = "$(grep -m1 "^menuentry 'Install Rare OS'" "$m/$cfg")" ] \
+              || { echo "$cfg: Install Rare OS is not the first (default) entry" >&2; exit 1; }
+          done
+          # the SuiPlay pad's driver, for the ISO's own kernel
+          kver="$(file -b "$m/images/pxeboot/vmlinuz" | grep -o 'version [^ ]*' | cut -d' ' -f2)"
+          grep -qx xpad.ko "$m/rescue/modules/$kver/order" || { echo "the ISO lacks xpad for its kernel $kver" >&2; exit 1; }
+          cat "$m/rescue/modules/$kver/order" "$m/rescue/modules/$kver/SOURCE"
           cat "$m"/*.ks | grep -q 'Hold the power button to cancel' || { echo "the ISO lacks Rare's kickstart" >&2; exit 1; }
           ls -l "$iso"
 

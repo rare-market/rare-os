@@ -45,6 +45,28 @@ cap() {
 # quiet CMD...: the same without printing.
 quiet() { cap "$@" >/dev/null; }
 
+# ------------------------------------------------------------------ the SuiPlay's pad driver
+
+# The installer environment has no xpad, the driver of the SuiPlay's built-in pad (an Xbox 360-compatible USB
+# controller). finish-iso.sh puts it on the stick, with what it needs, from the installer's own kernel build
+# (pad-modules.sh): modules/<kernel version>/order lists the files, dependencies first. A module already there is
+# left alone; one that does not load (another kernel, a refused signature) leaves the keyboard as the way in.
+load_pad() {
+    local d f n
+    d="$HERE/modules/$(uname -r)"
+    [[ -r "$d/order" ]] || { log "pad driver: none on this stick for kernel $(uname -r)"; return 0; }
+    while read -r f; do
+        [[ -n "$f" ]] || continue
+        n="${f%%.ko*}"; n="${n//-/_}"
+        if [[ -d "/sys/module/$n" ]]; then log "pad driver: $n is already there"; continue; fi
+        if insmod "$d/$f" 2>>"$LOG"; then log "pad driver: $n loaded (taint: '$(cat "/sys/module/$n/taint" 2>/dev/null)')"
+        else log "pad driver: $n did not load"; fi
+    done <"$d/order"
+    command -v udevadm >/dev/null 2>&1 && udevadm settle -t 5 2>/dev/null
+    return 0
+}
+load_pad
+
 # ------------------------------------------------------------------ input: pad and keyboard
 
 KEY=""
@@ -683,6 +705,7 @@ trap 'umount_all; release_ro; exit 1' TERM HUP
 trap 'umount_all; release_ro; input_stop' EXIT
 # Secure Boot state (and mokutil) need efivarfs
 [[ -d /sys/firmware/efi/efivars ]] && ! mountpoint -q /sys/firmware/efi/efivars && mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null
+log "kernel $(uname -r); Secure Boot: $(sb_on && echo on || echo off); lockdown: $(cat /sys/kernel/security/lockdown 2>/dev/null || echo unknown)"
 stick_disk
 find_sysroot
 power_refresh

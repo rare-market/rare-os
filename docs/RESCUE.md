@@ -6,8 +6,7 @@ boot screen, or is stuck on a "Downloading system updates" screen. It works on d
 yourself and confirm it.**
 
 > Status: unit-tested and run in virtual machines (an ISO built from Rare OS 0.1.5, driven with a virtual
-> pad), **not yet on a SuiPlay**. On a SuiPlay the built-in pad does not work in this menu yet (see "Not
-> yet confirmed"): use a USB-C keyboard.
+> pad), **not yet on a SuiPlay**. See "Not yet confirmed" before relying on it.
 
 ## How to open it
 
@@ -15,8 +14,13 @@ yourself and confirm it.**
    [INSTALL.md](INSTALL.md)).
 2. Open the firmware boot menu and pick the stick. Expected shortcut: hold **Volume Up** + **LC** (left
    shoulder/stick button) and press **Power**, as on the AYANEO 2S. Not confirmed on a SuiPlay.
-3. The stick shows the Rare Rescue menu first. It waits for you. With no input it never changes anything
-   and never starts the erase countdown.
+3. The stick's own boot menu is hidden for 2 seconds and then starts the normal installer (which erases
+   the internal drive after a 20-second countdown). To get Rare Rescue instead, plug in a USB-C keyboard,
+   tap **Esc** as the stick starts, and pick **Rare Rescue** (the second entry). Not plugged in in time?
+   Hold the power button during the countdown; nothing is written before it ends.
+4. The Rare Rescue menu waits for you. With no input it never changes anything and never starts the erase
+   countdown. The stick brings the driver of the SuiPlay's built-in pad (`xpad`, built for the stick's own
+   kernel) and loads it for this menu; the keyboard works too.
 
 ### Controls
 
@@ -149,7 +153,7 @@ Source: Playtron's open-source `gameos` repository (`rootfs/usr/bin/playtronos-u
 ## Design: where the menu runs
 
 - **(a) In the existing anaconda `%pre`, before the countdown.** Reuses the ISO build, the OCI payload,
-  the Secure Boot handling and the single GRUB entry. Anaconda is Python, so stage2 has `python3` and
+  and the Secure Boot handling; one GRUB entry more, which only adds a kernel argument. Anaconda is Python, so stage2 has `python3` and
   the ostree stack that `ostreecontainer` installs need. The pad is read straight from
   `/dev/input/event*` with the Python standard library (no python-evdev). Tools that may be missing
   (`nvme`, `mokutil`, `grub2-editenv`, `journalctl`) are feature-detected, and the option says it is
@@ -158,19 +162,17 @@ Source: Playtron's open-source `gameos` repository (`rootfs/usr/bin/playtronos-u
   image to build, sign and test, a bigger ISO, a second boot entry that `finish-iso.sh` must add, and no
   extra hardware access over (a).
 
-**Decision: (a).** The stage2 contents are unverified here (no VM could be run); if a needed tool turns
-out to be missing, the fix is to feature-detect around it or revisit (b).
+**Decision: (a)**, opened only from its own boot entry so the default install needs no input, as before.
 
 ## For developers
 
 - `image/installer/rescue/rescue.sh` (menu and actions), `lib.sh` (parsing and decisions, no side
   effects), `input.py` (event reader: pad and keyboard, hold-to-confirm).
-- `image/installer/finish-iso.sh` copies the folder to `/rescue` on the ISO. `image/installer/config.toml`
-  `%pre` runs `rescue.sh` before the countdown and continues to the unchanged erase flow only on exit
-  code 42 (option 7). Any other exit, crash included, never continues to the erase.
-- The existing unattended installer tests (`image/vm/test.sh usbiso` and `image/vm/first-install.sh
-  install`) now press "Erase and install" on a virtual pad (`vpad.py`: down six times, A, hold A) about
-  once a minute until the installer's countdown has taken over, because the menu otherwise waits for ever.
+- `image/installer/finish-iso.sh` copies the folder to `/rescue` on the ISO, adds the "Rare Rescue" GRUB entry
+  (the install entry plus the kernel argument `rare.rescue`) and puts the pad driver in `/rescue/modules/<kernel
+  version>/` (`pad-modules.sh`). `image/installer/config.toml` `%pre` runs `rescue.sh` only with
+  `rare.rescue`, and continues to the unchanged erase flow only on exit code 42 (option 7). Any other exit,
+  crash included, never continues to the erase. Without `rare.rescue` it is the installer as before.
 - Tests: `image/tests/rescue-lib.sh` and `image/tests/rescue-input.py` (unit tests);
-  `image/vm/test.sh rescue` (VM scenarios driven with `vpad.py`). The VM scenarios, and the changes to
-  `usbiso` and `first-install.sh`, have not been run: no QEMU was available where they were written.
+  `image/vm/test.sh rescue` (VM scenarios: the rescue entry picked in GRUB, the menu driven with `vpad.py`).
+  `image/vm/test.sh usbiso` checks that the default entry installs with no input.

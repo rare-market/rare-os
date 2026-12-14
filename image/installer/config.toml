@@ -13,11 +13,12 @@ chvt 6
 # A handheld panel is 1920x1200 at about 7 inches: the 8x16 console font is unreadable there.
 setfont -C /dev/tty6 latarcyrheb-sun32 2>/dev/null || setfont latarcyrheb-sun32 2>/dev/null || true
 printf '\\033[?25l'
-# Rare Rescue (image/installer/rescue, put on the stick by finish-iso.sh): a menu first. Only "Erase and
-# install" (exit code 42) goes on to the countdown below, which is unchanged. Any other way out of the
-# menu (a crash, a restart that did not happen) never reaches the erase: it waits. A stick built
-# without the rescue folder behaves as before.
-if [ -r /run/install/repo/rescue/rescue.sh ]; then
+# Rare Rescue (image/installer/rescue, put on the stick by finish-iso.sh) runs only from the stick's own
+# "Rare Rescue" boot entry (kernel argument rare.rescue); "Install Rare OS", the default, goes straight to the
+# countdown below as it always has. In the rescue entry only "Erase and install" (exit code 42) goes on to
+# the countdown; any other way out of the menu (a crash, a restart that did not happen) never reaches the
+# erase: it waits.
+if [ -r /run/install/repo/rescue/rescue.sh ] && case " $(cat /proc/cmdline) " in *" rare.rescue "*) true ;; *) false ;; esac; then
     bash /run/install/repo/rescue/rescue.sh
     [ "$?" = 42 ] || { printf '\\033[2J\\033[H\\n   Rare Rescue stopped. Nothing was changed.\\n   Hold the power button to turn off.\\n'; sleep 3600; exit 1; }
     printf '\\033[?25l'
