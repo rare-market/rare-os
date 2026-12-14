@@ -300,6 +300,8 @@ pub fn log_files() -> Vec<PathBuf> {
             v.extend(l);
         }
     }
+    // The power and display record (events.rs); the user's half is in the state dir above.
+    v.push(PathBuf::from(crate::events::SYSTEM_FILE));
     v.push(rare_core::paths::cache_dir().join("panic.log"));
     for n in ["rare-launcher-debug.log", "rare-launcher-panic.log", "rare-journey.log"] {
         if let Some(p) = rare_core::paths::runtime_file(n) {
@@ -351,6 +353,8 @@ pub fn save_logs(device: &str) -> Result<PathBuf, String> {
         let mut n = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         if p.starts_with(rare_core::paths::home().join("rare-native")) {
             n = format!("preview-{n}");
+        } else if p == Path::new(crate::events::SYSTEM_FILE) {
+            n = "system-events.log".into();
         }
         if !seen.insert(n.clone()) {
             continue;

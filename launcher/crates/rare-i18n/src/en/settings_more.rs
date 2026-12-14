@@ -428,6 +428,22 @@ strings! {
     sup_uploading: "Uploading",
     /// Short: button, upload the logs and get a web link
     sup_get_link: "Get a link",
+    /// Settings > System > Support: the power and display record, newest first
+    sup_history: "Screen and power history",
+    sup_history_none: "Nothing recorded yet.",
+    /// One event in that record (rare-system events.rs kinds)
+    ev_boot: "Turned on",
+    ev_suspend: "Went to sleep",
+    ev_resume: "Woke up",
+    ev_screen_off: "Screen turned off",
+    ev_screen_on: "Screen turned on",
+    ev_backlight: "Brightness put back after waking",
+    ev_gpu_reset: "Graphics recovered from a freeze",
+    ev_session_start: "Rare started",
+    ev_session_restart: "Rare restarted its screen",
+    ev_launcher_hung: "Rare stopped responding and restarted",
+    ev_launcher_crash: "Rare closed unexpectedly",
+    ev_launcher_exit: "Rare lost the screen and restarted",
     sup_reset: "Factory reset",
     sup_reset_body: "Sign out and clear Rare, or erase everything on this device.",
     sup_needs_update: "Needs the next system update.",

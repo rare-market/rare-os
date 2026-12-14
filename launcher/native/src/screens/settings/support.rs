@@ -9,6 +9,7 @@ use super::{rows::*, SectionOut};
 use crate::screens::overlay::common::*;
 use rare_i18n::{tr, trf};
 use rare_render::Id;
+use rare_system::events as ev;
 use rare_system::support as sup;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -24,7 +25,14 @@ pub struct State {
     /// "save" or "link" while the logs are being made or uploaded.
     pub logs_busy: Option<&'static str>,
     pub last_bundle: Option<PathBuf>,
+    /// The newest power and display events (rare_system::events), None until read.
+    pub events: Option<Vec<ev::Event>>,
 }
+
+/// How many events the Support panel lists.
+const EVENTS_SHOWN: usize = 6;
+/// The fixtures' instant (rare_fixtures::FIXED_UNIX, 2026-10-27 13:41 UTC).
+const FIXTURE_NOW: i64 = 1_793_108_460;
 
 /// A sheet a worker wants the app to open.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,10 +81,47 @@ pub fn load(waker: Arc<dyn Fn() + Send + Sync>) {
             s.reset_ok = Some(ok);
         });
         waker();
+        let e = ev::recent(EVENTS_SHOWN);
+        edit(|s| s.events = Some(e));
+        waker();
         let z = sup::zones();
         edit(|s| s.zones = z);
         waker();
     });
+}
+
+/// One event's words: "Woke up".
+pub fn event_label(kind: &str) -> String {
+    let t = &tr().settings_more;
+    match kind {
+        "boot" => t.ev_boot,
+        "suspend" | "hibernate" | "hybrid-sleep" | "suspend-then-hibernate" => t.ev_suspend,
+        "resume" => t.ev_resume,
+        "screen-off" => t.ev_screen_off,
+        "screen-on" => t.ev_screen_on,
+        "backlight" => t.ev_backlight,
+        "gpu-reset" => t.ev_gpu_reset,
+        "session-start" => t.ev_session_start,
+        "session-restart" => t.ev_session_restart,
+        "launcher-hung" => t.ev_launcher_hung,
+        "launcher-crash" => t.ev_launcher_crash,
+        "launcher-exit" => t.ev_launcher_exit,
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+/// The history row's text: one event a line, newest first ("today 21:40  Woke up").
+pub fn events_text(events: &[ev::Event], now_ms: i64) -> String {
+    if events.is_empty() {
+        return tr().settings_more.sup_history_none.into();
+    }
+    events.iter().map(|e| format!("{}  {}", crate::screens::game::saves::when(e.at as i64 * 1000, now_ms), event_label(&e.kind))).collect::<Vec<_>>().join("\n")
+}
+
+fn fixture_events() -> Vec<ev::Event> {
+    let at = |m: u64, kind: &str| ev::Event { at: FIXTURE_NOW as u64 - m * 60, kind: kind.into(), detail: String::new() };
+    vec![at(2, "resume"), at(95, "suspend"), at(101, "screen-off"), at(240, "session-start"), at(241, "boot")]
 }
 
 fn fixture_time() -> sup::TimeInfo {
@@ -102,11 +147,11 @@ pub struct SupportRows {
 
 impl SupportRows {
     pub fn build(cx: &mut Cx, nav: &mut Nav, parent: Id) -> SupportRows {
-        let (time, busy, reset_ok) = if live::enabled() {
+        let (time, busy, reset_ok, events) = if live::enabled() {
             let s = get();
-            (s.time.unwrap_or_default(), s.logs_busy, s.reset_ok.unwrap_or(true))
+            (s.time.unwrap_or_default(), s.logs_busy, s.reset_ok.unwrap_or(true), s.events)
         } else {
-            (fixture_time(), None, true)
+            (fixture_time(), None, true, Some(fixture_events()))
         };
         let t = &tr().settings_more;
         let p = panel(cx, parent);
@@ -121,6 +166,11 @@ impl SupportRows {
         let save_btn = nav.add(b.group(10));
         let b = button(cx, row_.right, if busy == Some("link") { t.sup_uploading } else { t.sup_get_link }, v(busy.is_some()), Sz::Md, false).sid("logs-link").tag(32);
         let link_btn = nav.add(b.group(10));
+        // What the device went through lately: read on the device, never asked for.
+        if let Some(evs) = &events {
+            let now_ms = if live::enabled() { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) } else { FIXTURE_NOW * 1000 };
+            setting_row(cx, p, t.sup_history, Some(&events_text(evs, now_ms)), false);
+        }
         let body = if reset_ok { t.sup_reset_body } else { t.sup_needs_update };
         let row_ = setting_row(cx, p, t.sup_reset, Some(body), false);
         let b = button(cx, row_.right, t.sup_reset_btn, if reset_ok { Variant::Secondary } else { Variant::Dimmed }, Sz::Md, false).sid("factory-reset").tag(33);
@@ -300,6 +350,18 @@ pub fn run(act: &str, waker: Arc<dyn Fn() + Send + Sync>) -> Ran {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_lists_events_newest_first() {
+        let now = FIXTURE_NOW * 1000;
+        assert_eq!(events_text(&[], now), tr().settings_more.sup_history_none);
+        let t = events_text(&fixture_events(), now);
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].ends_with("  Woke up"), "{t}");
+        assert!(lines[4].ends_with("  Turned on"), "{t}");
+        assert_eq!(event_label("something-new"), "something-new");
+    }
 
     #[test]
     fn requests_queue_once() {

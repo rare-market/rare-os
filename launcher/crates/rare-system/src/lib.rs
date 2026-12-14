@@ -7,6 +7,7 @@ pub mod devmode;
 pub mod audio;
 pub mod brightness;
 pub mod display;
+pub mod events;
 pub mod freeze;
 pub mod gamefx;
 pub mod hud;
