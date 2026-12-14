@@ -124,6 +124,8 @@ jobs:
           done
           echo "all $(jq '.layers | length' "$d/${manifest#sha256:}") layers present and intact"
           cat "$m"/*.ks | grep -q "bootc switch .*$REGISTRY_IMAGE:stable" || { echo "the installed system would not follow $REGISTRY_IMAGE:stable" >&2; exit 1; }
+          for f in rescue.sh lib.sh input.py; do sudo test -s "$m/rescue/$f" || { echo "the ISO lacks rescue/$f" >&2; exit 1; }; done
+          cat "$m"/*.ks | grep -q 'rescue/rescue.sh' || { echo "the ISO's kickstart does not start Rare Rescue" >&2; exit 1; }
           cat "$m"/*.ks | grep -q 'Hold the power button to cancel' || { echo "the ISO lacks Rare's kickstart" >&2; exit 1; }
           ls -l "$iso"
 
