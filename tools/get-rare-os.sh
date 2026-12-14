@@ -18,6 +18,8 @@
 #   RARE_INSECURE_REGISTRY=1                     allow a plain-HTTP registry (testing only)
 #   RARE_MOK_PASSWORD=<text>                     one-time password for the Secure Boot key screen
 #                                                (default: rare)
+#   RARE_PROGRESS=net                            show progress from the network counter even when
+#                                                bootc can report it (testing only)
 #
 # Secure Boot: Rare OS's kernel is signed with Universal Blue's key (Rare OS is built on Bazzite),
 # not Fedora's. With Secure Boot on, that key must be added once (a "MOK", machine owner key),
@@ -25,9 +27,18 @@
 # A SuiPlay0X1 that came with GameOS has Secure Boot off (GameOS can't start with it on), so it
 # never sees that screen. The key is also in Rare OS at /etc/pki/akmods/certs/akmods-ublue.der.
 #
-# A log of every run is kept in /var/log/rare-os-get.log.
-# RARE_GET_V2
+# A log of every run is kept in /var/log/rare-os-get.log. Every way the script can end is written
+# there and on screen: done, a failure with bootc's exit code and what to do, or what stopped it
+# (Ctrl-C, a stop from outside). A closed SSH session does not stop it. A run that ends without a
+# word (killed, or a power cut) is named by the next run.
+# RARE_GET_V3
 set -euo pipefail
+
+# The whole script is one block: bash reads all of it before running any of it. Piped from curl, a
+# download cut short then runs nothing, and nothing the script starts can read the rest of the script
+# from stdin (bash reads a piped script as it goes, so a command that reads stdin would swallow it and
+# the script would end without a word when that command does).
+{
 
 IMAGE="${RARE_IMAGE:-${RARE_IMAGE_REPO:-@RARE_IMAGE_REPO@}:stable}"
 [[ $IMAGE != @* ]] || { echo "Set RARE_IMAGE (this copy of the script was not published with an image)." >&2; exit 1; }
@@ -35,7 +46,9 @@ GUIDE="https://rare.market/os"
 NEED_GB=20
 MIN_BATTERY=30
 STEPS=5
-LOG=/var/log/rare-os-get.log
+LOG="${RARE_GET_LOG:-/var/log/rare-os-get.log}"
+# image/tests/get-rare-os.sh runs the script unprivileged, with stub tools and its own log and lock.
+RUN="${RARE_GET_RUN:-/run}"
 REG="${IMAGE%%/*}"
 REF="${IMAGE#*/}"
 REPO="${REF%%[:@]*}"
@@ -79,13 +92,16 @@ else
     B= D= R= BLUE= OK= BAD= WARN=
 fi
 
-step=0
-step()  { step=$((step + 1)); printf '\n%s[%d/%d]%s %s%s%s\n' "$BLUE" "$step" "$STEPS" "$R" "$B" "$*" "$R"; }
+step=0 STEP_NAME=""
+step()  { step=$((step + 1)); STEP_NAME="$*"; printf '\n%s[%d/%d]%s %s%s%s\n' "$BLUE" "$step" "$STEPS" "$R" "$B" "$*" "$R"; }
 ok()    { printf '  %s✓%s %s\n' "$OK" "$R" "$*"; }
 note()  { printf '  %s%s%s\n' "$D" "$*" "$R"; }
 warn()  { printf '  %s!%s %s\n' "$WARN" "$R" "$*"; }
+# fail "what happened" "what to do" ...: the end of the run, on screen and in the log.
+FAILED=0
 fail()  {
-    printf '  %s✗%s %s\n' "$BAD" "$R" "$1" >&2
+    FAILED=1
+    printf '\n  %s✗%s %s\n' "$BAD" "$R" "$1" >&2
     shift
     for l in "$@"; do printf '    %s\n' "$l" >&2; done
     printf '\n  Nothing was changed. Help and the full guide: %s\n\n' "$GUIDE" >&2
@@ -127,9 +143,9 @@ ask() {
     [[ "${RARE_YES:-0}" == 1 ]] && return 0
     local a=""
     if [[ -t 0 ]]; then
-        read -r -p "  $1 [y/N] " a
-    elif [[ -r /dev/tty ]]; then
-        read -r -p "  $1 [y/N] " a </dev/tty
+        read -r -p "  $1 [y/N] " a || true
+    elif { : </dev/tty; } 2>/dev/null; then
+        read -r -p "  $1 [y/N] " a </dev/tty || true
     else
         fail "No terminal to ask for confirmation." "Run it again with RARE_YES=1 to continue without asking."
     fi
@@ -202,6 +218,93 @@ key_screen_text() {
 EOF
 }
 
+# ------------------------------------------------------------------ download progress
+
+# bootc and rpm-ostree show no progress when their output is not a terminal (here it goes through
+# tee to the log), so the download ran for 10 to 30 minutes without a line. The script prints its own:
+# from bootc's --progress-fd JSON lines when bootc has it, else from the network counter.
+
+gb() { # bytes -> "1.2 GB", "350 MB"
+    local b=$1
+    if (( b >= 1000000000 )); then printf '%d.%d GB' $((b / 1000000000)) $(((b % 1000000000) / 100000000))
+    else printf '%d MB' $((b / 1000000)); fi
+}
+left() { # seconds -> "about 12 minutes left"
+    local m=$((($1 + 59) / 60))
+    if (( m <= 1 )); then printf 'about a minute left'
+    elif (( m < 90 )); then printf 'about %d minutes left' "$m"
+    else printf 'about %d hours left' $(((m + 30) / 60)); fi
+}
+# A line at every 5 %, and at least once a minute while bytes arrive; a word after 5 minutes without any.
+# stdin: bootc's progress JSON (one event a line; top-level keys come before "subtasks").
+progress_reader() {
+    # A process substitution keeps the script's traps: without this, its end ran the script's
+    # cleanup (SELinux back to enforcing, the run marked as ended) while bootc was still going.
+    trap - EXIT ERR INT TERM
+    set +e
+    local line r b c t got all pct shown_pct=-1 shown_t=$SECONDS shown_b=0 moved_t=$SECONDS last_done=-1 quiet=0 first=1 rate
+    while :; do
+        IFS= read -r -t 30 line; r=$?
+        if (( r > 128 )); then
+            if (( !quiet && SECONDS - moved_t >= 300 )); then
+                warn "Nothing has arrived for 5 minutes. Check the Wi-Fi: the download carries on by itself when it is back."
+                quiet=1
+            fi
+            continue
+        fi
+        (( r == 0 )) || break
+        [[ "$line" == *'"ProgressBytes"'* ]] || continue
+        [[ "$line" =~ \"bytes\":([0-9]+) ]] && b=${BASH_REMATCH[1]} || continue
+        [[ "$line" =~ \"bytesCached\":([0-9]+) ]] && c=${BASH_REMATCH[1]} || c=0
+        [[ "$line" =~ \"bytesTotal\":([0-9]+) ]] && t=${BASH_REMATCH[1]} || continue
+        got=$((c + b)) all=$((c + t))
+        (( all > 0 )) || continue
+        if (( first )); then
+            first=0 shown_b=$got
+            if (( c > 0 )); then ok "$(gb "$c") of $(gb "$all") is already on this device from an earlier run: carrying on from there"; fi
+        fi
+        if (( got != last_done )); then
+            last_done=$got moved_t=$SECONDS
+            if (( quiet )); then note "Downloading again."; quiet=0; fi
+        fi
+        pct=$((got * 100 / all))
+        if (( pct / 5 > shown_pct / 5 || (SECONDS - shown_t >= 60 && got > shown_b) )); then
+            rate=0
+            (( SECONDS > shown_t )) && rate=$(((got - shown_b) / (SECONDS - shown_t)))
+            if (( rate > 0 && got < all )); then
+                note "Downloaded $(gb "$got") of $(gb "$all") (${pct}%), $(gb "$rate")/s, $(left $(((all - got) / rate)))"
+            else
+                note "Downloaded $(gb "$got") of $(gb "$all") (${pct}%)"
+            fi
+            shown_pct=$pct shown_t=$SECONDS shown_b=$got
+        fi
+    done
+}
+# All interfaces' received bytes but lo.
+net_rx() { awk 'NR > 2 { sub(/^[^:]*:/, ""); if ($0 != "") s += $1 } END { printf "%d\n", s }' /proc/net/dev 2>/dev/null; }
+# Without bootc's numbers: what arrived over the network, once a minute. $1: the tool's output so far,
+# where bootc names the download size ("layers needed: 122 (4.8 GB)").
+net_progress() {
+    trap - EXIT ERR INT
+    set +e
+    local out="$1" start now last lt=$SECONDS need="" rate sp=""
+    trap '[[ -n "$sp" ]] && kill "$sp" 2>/dev/null; exit 0' TERM
+    start="$(net_rx)"; last=$start
+    while :; do
+        sleep 60 >/dev/null 2>&1 & sp=$!
+        wait "$sp"
+        now="$(net_rx)"
+        [[ -n "$need" ]] || need="$(sed -n 's/.*layers needed: [0-9]* (\([0-9.]*\) \([kMG]\)B).*/\1 \2/p' "$out" 2>/dev/null | tail -n 1 | awk '{ m = ($2 == "G") ? 1e9 : ($2 == "M") ? 1e6 : 1e3; printf "%d", $1 * m }')"
+        rate=$(((now - last) / (SECONDS - lt > 0 ? SECONDS - lt : 1)))
+        if [[ -n "$need" ]] && (( need > 0 )); then
+            note "Still downloading: about $(gb $((now - start))) of $(gb "$need") so far, $(gb "$rate")/s"
+        else
+            note "Still downloading: about $(gb $((now - start))) so far, $(gb "$rate")/s"
+        fi
+        last=$now lt=$SECONDS
+    done
+}
+
 # ------------------------------------------------------------------ start
 
 printf '\n%sRare OS%s  %sswitch this device to Rare OS%s\n\n' "$BLUE" "$R" "$D" "$R"
@@ -210,27 +313,115 @@ qr
 printf '\n  What happens: five quick checks, then Rare OS downloads (about 8 GB) next to your\n'
 printf '  current system. Nothing changes until you restart, and you can always go back.\n'
 
-[[ $EUID -eq 0 ]] || fail "This needs administrator rights." "Run it with sudo:  curl -fsSL $GUIDE/get | sudo bash"
+[[ $EUID -eq 0 || "${RARE_GET_TEST:-0}" == 1 ]] || fail "This needs administrator rights." "Run it with sudo:  curl -fsSL $GUIDE/get | sudo bash"
 
-# Keep a log for support from here on (output still shows on screen).
+# One run at a time. A second one (the same command again after a dropped connection, or the phone
+# command next to the computer one) follows the first one's progress instead of starting bootc twice.
+LOCK="$RUN/rare-os-get.lock" PIDFILE="$RUN/rare-os-get.pid"
+if command -v flock >/dev/null && exec 8>>"$LOCK" && ! flock -n 8; then
+    other="$(cat "$PIDFILE" 2>/dev/null || true)"
+    if [[ "$other" =~ ^[0-9]+$ ]] && kill -0 "$other" 2>/dev/null; then
+        ok "Rare OS is already downloading on this device (an earlier run that is still going)."
+        note "Following it here. Ctrl-C stops only the watching, not the download."
+        printf '\n'
+        tail -n 4 -F --pid="$other" "$LOG" 2>/dev/null | grep -av --line-buffered '^----- ' || true
+        end="$(grep -a '^----- end ' "$LOG" 2>/dev/null | tail -n 1 || true)"
+        [[ "$end" == *" exit 0"* ]] && exit 0
+        exit 1
+    fi
+    FAILED=1
+    printf '\n  %s!%s An earlier run'"'"'s download is still finishing in the background.\n' "$WARN" "$R" >&2
+    printf '    Wait a few minutes, then run the same command again.\n\n' >&2
+    exit 1
+fi
+echo $$ >"$PIDFILE" 2>/dev/null || true
+
+# A log of the run from here on (output still shows on screen). The previous run's last mark says
+# whether it ended in a known way.
+LOGGING=0 TEE_PID=""
 if touch "$LOG" 2>/dev/null; then
-    printf '\n----- %s\n' "$(date -Is)" >>"$LOG"
-    exec > >(tee -a "$LOG") 2>&1
+    last_mark="$(grep -a '^----- ' "$LOG" 2>/dev/null | tail -n 1 || true)"
+    printf '\n----- %s get-rare-os v3\n' "$(date -Is)" >>"$LOG"
+    # tee in a session of its own: Ctrl-C and a closed terminal (signals to the terminal's process
+    # group) don't reach it, so the log gets the end of every run. (Not `trap '' INT HUP` in the
+    # process substitution: that left the script's own TERM trap unrun under systemctl stop.)
+    if command -v setsid >/dev/null; then exec > >(exec setsid tee -p -a "$LOG") 2>&1; else exec > >(exec tee -p -a "$LOG") 2>&1; fi
+    TEE_PID=$!
+    LOGGING=1
+    if [[ "$last_mark" == *" get-rare-os v3" ]]; then
+        printf '\n'
+        warn "The last run (started ${last_mark:6:19}) ended without a word: it was killed, or the device"
+        note "  restarted or lost power. This run carries on from there and keeps what it downloaded."
+    fi
 fi
 
 # Whatever happens from here on, the script puts back what it changed for the switch (SELinux mode,
-# temporary files), also when it stops on an error, Ctrl-C or a closed SSH session.
-KEY_FILE="" SWITCH_OUT="" SELINUX_RELAXED=0
+# temporary files) and says how it ended: on an error, Ctrl-C or a stop from outside.
+# A closed SSH session or terminal does not stop it: HUP is ignored (bootc and the rest inherit
+# that), so the download carries on and the log gets the result. Running the command again follows it.
+KEY_FILE="" SWITCH_OUT="" SELINUX_RELAXED=0 PROGRESS_PID="" SIGNAL="" SWITCHING=0 MAIN_PID=$BASHPID
+ERR_RC=0 ERR_LINE="" ERR_CMD=""
 selinux_back() {
     if (( SELINUX_RELAXED )); then { echo 1 > /sys/fs/selinux/enforce; } 2>/dev/null || true; SELINUX_RELAXED=0; fi
 }
+stop_progress() {
+    if [[ -n "$PROGRESS_PID" ]]; then kill "$PROGRESS_PID" 2>/dev/null || true; wait "$PROGRESS_PID" 2>/dev/null || true; PROGRESS_PID=""; fi
+}
+# The last words of a run: on screen through tee, or straight into the log when tee is gone (a stop
+# from outside reaches it too).
+say_end() {
+    if [[ -n "$TEE_PID" ]] && kill -0 "$TEE_PID" 2>/dev/null; then
+        printf '%s\n' "$@" >&2 || true
+    else
+        { printf '%s\n' "$@" >&2; } 2>/dev/null || true
+        if (( LOGGING )); then printf '%s\n' "$@" >>"$LOG" 2>/dev/null || true; fi
+    fi
+}
 cleanup() {
+    local rc=$? what
+    # Only the script itself: a subshell that kept the trap (a process substitution does) just ends.
+    [[ "$BASHPID" == "$MAIN_PID" ]] || return 0
+    trap '' PIPE INT TERM HUP
+    # Ended by a signal whose trap did not get to run first (bash runs this on a fatal signal too).
+    if [[ -z "$SIGNAL" ]] && (( rc > 128 )); then
+        case $((rc - 128)) in 2) SIGNAL=INT ;; 15) SIGNAL=TERM ;; esac
+    fi
+    stop_progress
     selinux_back
     if [[ -n "$KEY_FILE" ]]; then rm -f "$KEY_FILE"; fi
     if [[ -n "$SWITCH_OUT" ]]; then rm -f "$SWITCH_OUT"; fi
+    if (( rc != 0 && FAILED == 0 )); then
+        if (( SWITCHING )); then
+            what="The download stopped; what it already downloaded is kept, and your current system is untouched."
+        else
+            what="Nothing was changed."
+        fi
+        case "$SIGNAL" in
+            INT)  say_end "" "  ${BAD}✗${R} Stopped with Ctrl-C (exit code $rc)." \
+                      "    $what" "    Run the same command again to carry on." "" ;;
+            TERM) say_end "" "  ${BAD}✗${R} Something on this device stopped the run (SIGTERM, exit code $rc): a restart or" \
+                      "    shutdown, a system update, or systemctl stop." "    $what" \
+                      "    Run the same command again to carry on." "" ;;
+            *)    say_end "" "  ${BAD}✗${R} The run stopped unexpectedly at step ${step}/${STEPS} (${STEP_NAME:-start}): exit code $(( ERR_RC ? ERR_RC : rc ))" \
+                      "    from: ${ERR_CMD:-unknown} (line ${ERR_LINE:-?} of the script)." "    $what" \
+                      "    Run the same command again. If it stops at the same place, the full guide has help: $GUIDE" "" ;;
+        esac
+    fi
+    if [[ "$(cat "$PIDFILE" 2>/dev/null)" == "$$" ]]; then rm -f "$PIDFILE"; fi
+    # Wait for tee to write the last lines, then mark the end of this run.
+    if (( LOGGING )); then
+        exec >&- 2>&-
+        local _
+        for _ in {1..50}; do [[ -n "$TEE_PID" ]] && kill -0 "$TEE_PID" 2>/dev/null || break; sleep 0.1; done
+        printf -- '----- end %s exit %d%s\n' "$(date -Is)" "$rc" "${SIGNAL:+ (SIG$SIGNAL)}" >>"$LOG" 2>/dev/null || true
+    fi
 }
+set -E
+trap 'ERR_RC=$? ERR_LINE=$LINENO ERR_CMD=$BASH_COMMAND' ERR
 trap cleanup EXIT
-trap 'exit 130' INT TERM HUP
+trap 'SIGNAL=INT; exit 130' INT
+trap 'SIGNAL=TERM; exit 143' TERM
+trap '' HUP
 
 # ------------------------------------------------------------------ 1. device
 
@@ -360,13 +551,15 @@ if (( MOK_NEEDED )); then
     key_screen_text
 fi
 printf '\n'
-ask "Download Rare OS now? Your files and games stay." || { printf '\n  Stopped. Nothing was changed.\n\n'; exit 1; }
+ask "Download Rare OS now? Your files and games stay." || { FAILED=1; printf '\n  Stopped. Nothing was changed.\n\n'; exit 1; }
 
 # The current OS does not have Rare's signing key yet, so this first download is checked by
 # TLS only. Rare OS ships the key and moves its own updates to signature-checked downloads
 # on its first boot.
-note "Downloading about 8 GB. On good Wi-Fi this takes 10 to 30 minutes; keep the device awake and plugged in."
-note "If it stops halfway, run the same command again: it keeps what it already downloaded."
+note "Downloading about 5 GB. On good Wi-Fi this takes 10 to 30 minutes; keep the device awake and plugged in."
+note "Progress shows here every few percent. If this window closes or the connection drops, the download"
+note "keeps going on the device: sign in again and run the same command to follow it. If it stops, run"
+note "the same command again: it keeps what it already downloaded."
 
 # SELinux: the switch writes Rare OS's files with Rare OS's own SELinux labels, from Rare OS's
 # policy, which has types the running system's may not (Fedora 43's, which GameOS 43 is built
@@ -381,33 +574,125 @@ if [[ "$(cat "$SELINUX_ENFORCE" 2>/dev/null)" == 1 ]] && { echo 0 > "$SELINUX_EN
     SELINUX_RELAXED=1
     note "SELinux is permissive while Rare OS is written to disk, and enforcing again right after."
 fi
+printf '\n'
+
+# bootc's progress JSON (bootc 1.1.5 and later; the flag is hidden from --help but parsed).
+PROGRESS_FD=0
+if [[ $TOOL == bootc && "${RARE_PROGRESS:-}" != net ]] && bootc switch --progress-fd 3 --help >/dev/null 2>&1 3>/dev/null; then
+    PROGRESS_FD=1
+fi
+# Rare OS queued for the next start (bootc status: the staged deployment is $IMAGE). A bootc whose
+# status can't be read this way gets the benefit of the doubt.
+staged_rare() {
+    [[ $TOOL == bootc ]] || return 0
+    local st
+    st="$(bootc status --format yaml 2>/dev/null || bootc status 2>/dev/null || true)"
+    grep -q '^  staged:' <<<"$st" || return 0
+    awk '/^  staged:/ { s = 1; next } /^  [a-zA-Z]+:/ { s = 0 } s && $1 == "image:" && NF == 2 { print $2 }' <<<"$st" \
+        | grep -qxF "$IMAGE"
+}
+# One download-and-stage. $1: switch (to $IMAGE) or upgrade (the image already set, not staged).
+# stdin is /dev/null: nothing bootc starts may read stdin, which is this script when piped from curl.
+switch_once() {
+    local cmd
+    if [[ $TOOL == rpm-ostree ]]; then
+        cmd=(rpm-ostree rebase "ostree-unverified-registry:${IMAGE}")
+    elif [[ $1 == upgrade ]]; then
+        cmd=(bootc upgrade)
+    else
+        cmd=(bootc switch --transport registry "$IMAGE")
+    fi
+    if (( PROGRESS_FD )); then
+        "${cmd[@]}" --progress-fd 3 </dev/null 3> >(progress_reader) 2>&1 | tee -a "$SWITCH_OUT"
+    else
+        net_progress "$SWITCH_OUT" & PROGRESS_PID=$!
+        "${cmd[@]}" </dev/null 2>&1 | tee -a "$SWITCH_OUT"
+    fi
+    local rc=${PIPESTATUS[0]}
+    stop_progress
+    return "$rc"
+}
+# A failure another try may get past: the connection dropped, the server was busy.
+passing_error() {
+    grep -qiE 'unexpected eof|connection reset|broken pipe|timed out|timeout|temporary failure|network is unreachable|no route|connection refused|tls handshake|too many requests| 50[0234] |internal server error|bad gateway|service unavailable|i/o error on read|stream error|http2' "$1"
+}
+# bootc's own error, for the failure message (the lines may have scrolled away).
+tool_said() {
+    grep -aiE 'error|failed|denied' "$1" 2>/dev/null | grep -v '^  ' | tail -n 2 | cut -c1-300 || true
+}
 
 SWITCH_OUT="$(mktemp /tmp/rare-os-switch.XXXXXX.log)"
-set +e
-if [[ $TOOL == bootc ]]; then
-    bootc switch --transport registry "$IMAGE" 2>&1 | tee "$SWITCH_OUT"
-else
-    rpm-ostree rebase "ostree-unverified-registry:${IMAGE}" 2>&1 | tee "$SWITCH_OUT"
-fi
-rc=${PIPESTATUS[0]}
-set -e
+SWITCHING=1
+verb=switch tries=0 rc=0
+while :; do
+    tries=$((tries + 1)) rc=0
+    : >"$SWITCH_OUT"
+    switch_once "$verb" || rc=$?
+    if (( rc == 0 )); then
+        # Done only when Rare OS is really queued. bootc says "Image specification is unchanged" and
+        # stages nothing when Rare OS was already chosen but its staged copy is gone (a GameOS update,
+        # a forced power-off before the restart): bootc upgrade stages it again from what is downloaded.
+        staged_rare && break
+        if [[ $verb == switch && $tries -lt 3 ]]; then
+            note "Rare OS is chosen but not queued for the next start yet; queueing it again."
+            verb=upgrade
+            continue
+        fi
+        rc=1
+        echo "error: bootc finished, but Rare OS is not queued for the next start" >>"$SWITCH_OUT"
+        break
+    fi
+    (( rc > 128 )) && break
+    if (( tries < 3 )) && passing_error "$SWITCH_OUT"; then
+        warn "The download stopped (bootc exit code $rc): $(tool_said "$SWITCH_OUT" | tail -n 1)"
+        note "Trying again in 15 seconds (try $((tries + 1)) of 3); what is downloaded is kept."
+        sleep "${RARE_GET_RETRY_WAIT:-15}"
+        continue
+    fi
+    break
+done
 selinux_back
 if (( rc != 0 )); then
-    if grep -q 'GetLayerInfo' "$SWITCH_OUT"; then
-        fail "This system's image tools are too old to read this Rare OS download (GetLayerInfo)." \
+    said="$(tool_said "$SWITCH_OUT")"
+    tool="${TOOL}"
+    sig=""
+    if (( rc > 128 )); then sig="$(kill -l $((rc - 128)) 2>/dev/null || echo $((rc - 128)))"; fi
+    if [[ -n "$sig" ]] && journalctl -k -b --since "-3h" --no-pager -q 2>/dev/null | grep -qiE 'out of memory|oom-kill|oom_reaper'; then
+        fail "The device ran out of memory and stopped the download ($tool was killed with SIG$sig, exit code $rc)." \
+             "Close any game or app that is running (or restart the device), then run the same command again:" \
+             "it keeps what it already downloaded. Your current system is untouched."
+    elif [[ -n "$sig" ]]; then
+        fail "The download was stopped from outside ($tool was killed with SIG$sig, exit code $rc)." \
+             "Something on the device ended it: a system update, a shutdown, or another program." \
+             "Run the same command again: it keeps what it already downloaded. Your current system is untouched."
+    elif grep -q 'GetLayerInfo' "$SWITCH_OUT"; then
+        fail "This system's image tools are too old to read this Rare OS download ($tool exit code $rc: GetLayerInfo)." \
              "Install your current system's latest update first (on a SuiPlay: GameOS's own system" \
              "update), restart, then run the command again. Your current system is untouched."
     elif grep -q 'security.selinux' "$SWITCH_OUT"; then
-        fail "SELinux refused Rare OS's files." \
+        fail "SELinux refused Rare OS's files ($tool exit code $rc)." \
              "Run  sudo setenforce 0  and then the command again (SELinux is enforcing again at the next start)." \
              "Your current system is untouched."
     elif grep -qi 'no space left' "$SWITCH_OUT"; then
-        fail "The system drive ran out of space during the download." \
+        fail "The system drive ran out of space during the download ($tool exit code $rc)." \
              "Uninstall a game or two to make room, then run the command again. Your current system is untouched."
+    elif grep -qiE 'sysroot lock|transaction in progress|another operation|locked' "$SWITCH_OUT"; then
+        fail "Another system change is running on this device ($tool exit code $rc), probably a system update." \
+             "Wait until it is done (or restart the device), then run the command again. Your current system is untouched."
+    elif grep -qiE 'manifest unknown|not found|denied|unauthorized' "$SWITCH_OUT"; then
+        fail "The download server refused the Rare OS download ($tool exit code $rc)." \
+             "${said:-No reason given.}" \
+             "Try again in a few minutes. Your current system is untouched."
+    elif passing_error "$SWITCH_OUT"; then
+        fail "The connection to the download server kept dropping ($tool exit code $rc, $tries tries)." \
+             "${said:-No reason given.}" \
+             "Check the Wi-Fi, then run the same command again: it keeps what it already downloaded."
     fi
-    fail "The switch did not finish (the error is just above)." \
-         "Your current system is untouched. Check Wi-Fi and run the command again: it keeps what it already downloaded."
+    fail "The switch did not finish ($tool exit code $rc)." \
+         "${tool} said: ${said:-nothing (its full output is just above)}" \
+         "Your current system is untouched. Run the same command again: it keeps what it already downloaded."
 fi
+SWITCHING=0
 
 drop_staged() {
     if [[ $TOOL == bootc ]]; then
@@ -458,7 +743,9 @@ fi
 printf '\n'
 if [[ "${RARE_REBOOT:-0}" == 1 ]]; then
     systemctl reboot
-elif [[ "${RARE_YES:-0}" != 1 ]] && { [[ -t 0 ]] || [[ -r /dev/tty ]]; } && ask "Restart now?"; then
+elif [[ "${RARE_YES:-0}" != 1 ]] && { [[ -t 0 ]] || { : </dev/tty; } 2>/dev/null; } && ask "Restart now?"; then
     printf '\n  Restarting...\n'
     systemctl reboot
 fi
+exit 0
+}

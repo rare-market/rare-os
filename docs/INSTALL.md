@@ -140,6 +140,23 @@ sudo rpm-ostree rebase ostree-unverified-registry:$RARE_IMAGE_REPO:stable   # ol
 
 Every run is logged to `/var/log/rare-os-get.log` for support.
 
+During the download it prints its own progress every 5 % and at least once a minute ("Downloaded
+1.2 of 4.8 GB (25%), 3.1 MB/s, about 20 minutes left"), on screen and in the log, from bootc's
+`--progress-fd` (older bootc and rpm-ostree: the bytes received, from `/proc/net/dev`). bootc and
+rpm-ostree show nothing when their output is not a terminal, so the phone route's log used to stop
+at bootc's `layers already present: ...; layers needed: ...` line for the whole download.
+
+Every way a run ends is said on screen and in the log, with the tool's exit code and what to do:
+done, a named failure (no space, server refused, connection kept dropping after three tries, out of
+memory, killed from outside, another system change running), Ctrl-C, or a stop from outside (SIGTERM).
+Each run ends with a `----- end <time> exit <code>` line in the log, and a run that ended without
+one (killed, power cut) is named by the next run. A closed SSH session does not stop the download
+(the script ignores SIGHUP; the log gets the result). Running the command again while a run is
+still going follows that run's progress instead of starting a second bootc, and a run after an
+interrupted one carries on from the layers already downloaded (it says how much). bootc's stdin is
+`/dev/null`, and the whole script is one `{ ... }` block, so bash reads all of it before running any
+of it when it is piped from curl. Tests: `image/tests/get-rare-os.sh` (stub bootc).
+
 The old OS does not have Rare's signing key, so this first download is checked by HTTPS only.
 Rare OS carries the key (`/etc/pki/containers/rare-os.pub`) and a signature policy for
 `$RARE_IMAGE_REPO`; on its first boot it moves its own update source to the
