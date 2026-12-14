@@ -299,8 +299,8 @@ The stick opens in **Rare Rescue**, a repair menu, first; the erase-and-install 
    written before the countdown ends. Otherwise it installs and restarts into Rare OS by itself
    (about 10 minutes).
 
-   Not confirmed on a SuiPlay: whether its pad is recognized in the installer environment. If the menu
-   does not react to the pad, plug in a USB-C keyboard (see [RESCUE.md](RESCUE.md), "Not yet confirmed").
+   On a SuiPlay the built-in pad does not work in the installer environment yet (it lacks the pad's
+   driver): plug in a USB-C keyboard (see [RESCUE.md](RESCUE.md), "Not yet confirmed").
 4. When Rare OS has started, unplug the stick. The installer puts Rare OS first in the firmware's
    boot order, so the restart goes to Rare OS even with the stick still in. If the installer
    screen comes back instead, hold the power button to turn off, unplug the stick, power on.

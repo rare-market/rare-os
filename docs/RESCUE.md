@@ -5,8 +5,9 @@ boot screen, or is stuck on a "Downloading system updates" screen. It works on d
 (Playtron) and on devices running Rare OS. **Nothing is erased unless you pick "Erase and install" (item 7)
 yourself and confirm it.**
 
-> Status: written and unit-tested logic, but **not yet run in a virtual machine or on a SuiPlay**. See
-> "Not yet confirmed" below before relying on it.
+> Status: unit-tested and run in virtual machines (an ISO built from Rare OS 0.1.5, driven with a virtual
+> pad), **not yet on a SuiPlay**. On a SuiPlay the built-in pad does not work in this menu yet (see "Not
+> yet confirmed"): use a USB-C keyboard.
 
 ## How to open it
 
@@ -55,7 +56,8 @@ arrow keys or `k`/`j` to move, Enter to pick, `b` or Esc to go back, and **Enter
    `/etc/playtron-os.conf`. See "What the GameOS update screen waits on" below.
 4. **Repair the boot loader.** Pick a system (the one that starts next is preselected); its own shim and
    GRUB are put back on the EFI partition as `EFI/fedora/shimx64.efi` and `EFI/fedora/grubx64.efi`, and
-   also the fallback `EFI/BOOT/BOOTX64.EFI` when that system's image carries one. GameOS's files are used
+   also the fallback `EFI/BOOT/BOOTX64.EFI` when that system's image carries one, with MokManager
+   (`mmx64.efi`) and the fallback loader (`fbx64.efi`) from the same shim build. GameOS's files are used
    for GameOS and Rare OS's for Rare OS; the two are never mixed, because all files come from the same
    system. Every file is first copied next to its target and checked (SHA-256); only if all of them are
    good are they renamed into place, so a failed copy replaces nothing. It refuses unless the internal
