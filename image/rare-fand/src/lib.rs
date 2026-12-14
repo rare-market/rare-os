@@ -7,6 +7,7 @@ pub mod battery;
 pub mod control;
 pub mod curve;
 pub mod daemon;
+pub mod events;
 pub mod hwmon;
 pub mod lights;
 pub mod store;

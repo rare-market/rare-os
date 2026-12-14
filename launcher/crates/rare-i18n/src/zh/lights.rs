@@ -5,7 +5,7 @@ translate! { lights {
     mode_on: "开",
     mode_off: "关",
     default_body: "由手柄自己控制灯光，保持出厂状态。",
-    on_body: "使用下方的颜色和效果。设备睡眠时熄灭。",
+    on_body: "使用下方的颜色和效果。屏幕关闭或设备睡眠时熄灭。",
     off_body: "Rare OS 运行时始终熄灭。",
     none_body: "此设备没有 Rare 可设置的摇杆灯。",
     row_effect: "效果",

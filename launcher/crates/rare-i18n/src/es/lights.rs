@@ -5,7 +5,7 @@ translate! { lights {
     mode_on: "Encendidas",
     mode_off: "Apagadas",
     default_body: "El mando controla sus propias luces, como venía de fábrica.",
-    on_body: "El color y el efecto de abajo. Se apagan mientras el dispositivo duerme.",
+    on_body: "El color y el efecto de abajo. Se apagan con la pantalla apagada o mientras el dispositivo duerme.",
     off_body: "Apagadas siempre que Rare OS está en marcha.",
     none_body: "Este dispositivo no tiene luces en los sticks que Rare pueda ajustar.",
     row_effect: "Efecto",

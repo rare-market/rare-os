@@ -7,6 +7,7 @@
 
 use rare_fand::battery;
 use rare_fand::daemon::{Daemon, Stop};
+use rare_fand::events::Events;
 use rare_fand::hwmon::{self, Fan};
 use rare_fand::lights::{self, Lights};
 use rare_fand::store::STATE_FILE;
@@ -90,7 +91,14 @@ fn run(root: &Path, state: &Path) {
     let daemon = Arc::new(Mutex::new(daemon));
     let lock = || daemon.lock().unwrap_or_else(|e| e.into_inner());
     // The lights file sits next to the fan preset (/var/lib/rare/lights).
-    let lights = Arc::new(Mutex::new(Lights::new(root, &state.with_file_name("lights"))));
+    // The power and display record (events.rs), next to it: /var/lib/rare/events.log.
+    let events_path = state.with_file_name("events.log");
+    let boot_id = std::fs::read_to_string(root.join("proc/sys/kernel/random/boot_id")).unwrap_or_default();
+    if !boot_id.trim().is_empty() {
+        let kernel = std::fs::read_to_string(root.join("proc/sys/kernel/osrelease")).unwrap_or_default();
+        Events::new(&events_path).boot(&boot_id, &format!("kernel {}", kernel.trim()));
+    }
+    let lights = Arc::new(Mutex::new(Lights::new(root, &state.with_file_name("lights")).with_events(Events::new(&events_path))));
     let lights_lock = || lights.lock().unwrap_or_else(|e| e.into_inner());
     let mut bus = None;
     let mut next_bus = Instant::now();

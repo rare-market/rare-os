@@ -11,7 +11,7 @@ strings! {
     mode_off: "Off",
     /// Row line under Stick lights for each choice
     default_body: "The controller runs its own lights, as it came.",
-    on_body: "The color and effect below. Dark while the device sleeps.",
+    on_body: "The color and effect below. Dark while the screen is off or the device sleeps.",
     off_body: "Dark whenever Rare OS is running.",
     /// Row line when the device has no stick lights
     none_body: "This device has no stick lights Rare can set.",

@@ -45,7 +45,9 @@
  *     changed is written whole, closed by 3/0/0, the order ayaneo-platform and HueSync use; an
  *     unchanged ring is skipped. The writes run in a work item that sleeps between them (no busy
  *     wait), so an effect at 10 frames a second costs next to no CPU;
- *   - in suspend the rings go dark unless the EC has them; on resume the last frame comes back;
+ *   - in suspend the rings go dark, the EC's own lights (oem) too, so lit rings over a black
+ *     screen never mean "asleep"; on resume each mode comes back: the last
+ *     frame, or the EC's own lights;
  *   - at shutdown and unload the EC gets them back.
  *
  * sysfs, on /sys/class/leds/ayaneo:rgb:joystick_rings (the name InputPlumber and hhd look for):
@@ -758,8 +760,12 @@ void suiplay_rgb_suspend(struct device *dev)
 	mutex_unlock(&r->lock);
 	cancel_work_sync(&r->work);
 	mutex_lock(&r->hw_lock);
-	/* Dark while asleep; the EC's own lights (oem) are left to the EC. */
-	if (r->hw == HW_ON || r->hw == HW_UNKNOWN) {
+	/*
+	 * Dark while asleep, whatever the mode: the EC's own lights (oem) stay lit through s2idle,
+	 * which made a sleeping device look like an awake one with a black screen. Taking them is
+	 * what writing rgb_mode "off" does; resume hands them back (rgb_apply MODE_OEM releases).
+	 */
+	if (r->hw != HW_OFF) {
 		if (!rgb_take())
 			r->hw = HW_OFF;
 	}
@@ -774,7 +780,10 @@ void suiplay_rgb_resume(struct device *dev)
 		return;
 	mutex_lock(&r->hw_lock);
 	if (r->hw != HW_OEM) {
-		/* The EC may have reset its LED state: take it again and write the whole frame. */
+		/*
+		 * The EC may have reset its LED state: take it again and write the whole frame, or
+		 * (oem) release it back to the EC, which suspend took it from.
+		 */
 		r->hw = HW_UNKNOWN;
 		r->hw_valid = false;
 		r->settle = true;

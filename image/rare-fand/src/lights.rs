@@ -27,15 +27,23 @@
 //!   Rainbow are slow enough that a step a second reads as motion (BREATH, TURN);
 //! - on any other driver (no rgb_zones) effects are not animated: Breathe shows its color still,
 //!   Rainbow the left color, written once;
-//! - while the screen is off (every connected DRM connector reports dpms Off) an effect holds a
-//!   still frame and only looks at the screen once a second. In suspend rare-fand is frozen and the
-//!   driver keeps the rings dark (suiplay-rgb.c), then the effect goes on.
+//! - the rings follow the screen: while it is off (every connected DRM connector reports dpms
+//!   Off) they are dark, in every mode, Default (the EC's own lights) included, and they come back
+//!   as they were when it is on again. The screen is looked at once a second (SCREEN_EVERY). In
+//!   suspend rare-fand is frozen and the driver keeps the rings dark, the EC's own lights too
+//!   (suiplay-rgb.c). So a black panel with lit rings always means the device is awake with its
+//!   screen on (a session that died or hung), never a screen turned off or a device asleep.
+//!   On another driver (no rgb_mode) Default cannot be handed back after a dark spell,
+//!   so there only a color Rare drew goes dark. Each change is a screen-off / screen-on event in
+//!   /var/lib/rare/events.log (events.rs).
 
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use crate::events::Events;
 
 pub const LED: &str = "sys/class/leds/ayaneo:rgb:joystick_rings";
 pub const STATE_FILE: &str = "/var/lib/rare/lights";
@@ -232,6 +240,13 @@ pub fn still(spec: &Spec) -> Spec {
     Spec { effect: Effect::Solid, ..spec.clone() }
 }
 
+/// Whether the rings go dark while the screen is off: always on ayaneo_ec_suiplay (rgb_mode hands
+/// the EC its own lights back after), and on another driver only for a color Rare drew (Default
+/// there is the EC's, and "off" on the plain LED could not be undone).
+pub fn dark_when_off(led: &Led, spec: &Spec) -> bool {
+    led.zones || spec.mode == Mode::On
+}
+
 /// False only when the device has a connected display and every connected one is off (DPMS). No
 /// DRM in sysfs (a test, a container): on.
 pub fn screen_on(root: &Path) -> bool {
@@ -345,6 +360,9 @@ pub fn release(root: &Path) -> io::Result<bool> {
     }
 }
 
+/// How often the screen's state is read (a directory listing and a few small sysfs reads).
+pub const SCREEN_EVERY: Duration = Duration::from_secs(1);
+
 /// How long after start rare-fand looks again for the LED (or its rgb_zones) when it found none:
 /// 70-rare-fand.rules starts it when the driver's hwmon appears, and the driver registers the LED
 /// and its files just after.
@@ -364,6 +382,10 @@ pub struct Lights {
     last: Option<Out>,
     next: Option<Instant>,
     error: Option<String>,
+    /// The screen as last read (true until the first read).
+    screen: bool,
+    next_screen: Option<Instant>,
+    events: Option<Events>,
 }
 
 impl Lights {
@@ -374,7 +396,40 @@ impl Lights {
             let kind = if l.zones { "rgb_zones" } else { "plain multicolor LED, effects held still" };
             eprintln!("rare-fand: stick lights at {} ({kind}), {} ring{}, {}", l.dir.display(), l.rings, if l.rings == 1 { "" } else { "s" }, spec.encode());
         }
-        Lights { led, started: Instant::now(), refind: None, root: root.to_path_buf(), path: path.to_path_buf(), spec, t0: Instant::now(), last: None, next: None, error: None }
+        Lights { led, started: Instant::now(), refind: None, root: root.to_path_buf(), path: path.to_path_buf(), spec, t0: Instant::now(), last: None, next: None, error: None, screen: true, next_screen: None, events: None }
+    }
+
+    /// Screen changes go to this record too.
+    pub fn with_events(mut self, events: Events) -> Lights {
+        self.events = Some(events);
+        self
+    }
+
+    /// The screen as last read: false while every connected display is off.
+    pub fn screen(&self) -> bool {
+        self.screen
+    }
+
+    /// Reads the screen once every SCREEN_EVERY; a change redraws at once and is recorded.
+    fn watch_screen(&mut self, now: Instant) {
+        if self.next_screen.is_some_and(|n| now < n) {
+            return;
+        }
+        self.next_screen = Some(now + SCREEN_EVERY);
+        let on = screen_on(&self.root);
+        if on == self.screen {
+            return;
+        }
+        self.screen = on;
+        self.next = None;
+        let rings = match &self.led {
+            Some(l) if dark_when_off(l, &self.spec) => if on { " (stick lights back)" } else { " (stick lights off)" },
+            _ => "",
+        };
+        eprintln!("rare-fand: screen {}{rings}", if on { "on" } else { "off" });
+        if let Some(e) = &self.events {
+            e.record(if on { "screen-on" } else { "screen-off" }, rings.trim().trim_start_matches('(').trim_end_matches(')'));
+        }
     }
 
     pub fn available(&self) -> bool {
@@ -418,25 +473,29 @@ impl Lights {
     /// Draws the frame due at `now`; cheap when nothing is due.
     pub fn tick(&mut self, now: Instant) {
         self.refind(now);
+        self.watch_screen(now);
         let Some(led) = &self.led else { return };
         if self.next.is_some_and(|n| now < n) {
             return;
         }
         let spec = for_rings(&self.spec, led.rings);
         let animated = interval(&spec).is_some();
-        let (spec, next) = if !animated {
-            (spec, None)
-        } else if !led.animates() {
-            // Another driver: the color, still, once.
-            (still(&spec), None)
-        } else if !screen_on(&self.root) {
-            // Nobody sees it: hold still, look at the screen again in a frame.
-            (still(&spec), Some(now + FRAME))
+        let out = if !self.screen && dark_when_off(led, &spec) {
+            // The screen is off: so are the rings, until watch_screen sees it on.
+            self.next = None;
+            Out::Off
         } else {
-            (spec, Some(now + FRAME))
+            let (spec, next) = if !animated {
+                (spec, None)
+            } else if !led.animates() {
+                // Another driver: the color, still, once.
+                (still(&spec), None)
+            } else {
+                (spec, Some(now + FRAME))
+            };
+            self.next = next;
+            render(&spec, (now - self.t0).as_secs_f32())
         };
-        let out = render(&spec, (now - self.t0).as_secs_f32());
-        self.next = next;
         if self.last.as_ref() == Some(&out) {
             return;
         }
@@ -728,7 +787,7 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// Screen off: the effect stops (one still frame, then nothing); back on, it goes on.
+    /// Screen off: the rings go dark (the effect stops); back on, the effect goes on.
     #[test]
     fn effects_stop_while_the_screen_is_off() {
         let root = fake("screen", true);
@@ -738,10 +797,61 @@ mod tests {
         let mut l = Lights::new(&root, &root.join("lights"));
         l.set(Spec { mode: Mode::On, effect: Effect::Breathe, left: [0, 0, 255], right: [0, 0, 255], brightness: 100 }, t);
         let frames = run(&mut l, &led, "rgb_zones", t, 20);
-        assert_eq!(frames, vec![["0000ff"; 8].join(" ")], "held at its color while the screen is off");
+        assert!(frames.is_empty(), "no frame while the screen is off: {frames:?}");
+        assert_eq!(fs::read_to_string(led.join("rgb_mode")).unwrap(), "off");
         connector(&root, "card1-eDP-1", "connected", "On");
         let frames = run(&mut l, &led, "rgb_zones", t + Duration::from_secs(21), 10);
         assert!(frames.len() >= 8, "breathing again: {} frames in 10 s", frames.len());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Default (the EC's own lights) goes dark with the screen too, and goes back to the
+    /// EC after, within a second each way; both changes are recorded.
+    #[test]
+    fn default_lights_follow_the_screen() {
+        let root = fake("screen-default", true);
+        let led = root.join(LED);
+        connector(&root, "card1-eDP-1", "connected", "On");
+        let t = Instant::now();
+        let ev = root.join("events.log");
+        let mut l = Lights::new(&root, &root.join("lights")).with_events(Events::new(&ev));
+        l.tick(t);
+        assert_eq!(fs::read_to_string(led.join("rgb_mode")).unwrap(), "oem");
+        connector(&root, "card1-eDP-1", "connected", "Off");
+        l.tick(t + Duration::from_millis(500));
+        assert_eq!(fs::read_to_string(led.join("rgb_mode")).unwrap(), "oem", "read once a second");
+        l.tick(t + Duration::from_millis(1000));
+        assert!(!l.screen());
+        assert_eq!(fs::read_to_string(led.join("rgb_mode")).unwrap(), "off");
+        connector(&root, "card1-eDP-1", "connected", "On");
+        l.tick(t + Duration::from_millis(2000));
+        assert_eq!(fs::read_to_string(led.join("rgb_mode")).unwrap(), "oem");
+        let log = fs::read_to_string(&ev).unwrap();
+        let kinds: Vec<&str> = log.lines().map(|x| x.split(' ').nth(1).unwrap()).collect();
+        assert_eq!(kinds, ["screen-off", "screen-on"]);
+        assert!(log.lines().next().unwrap().ends_with("screen-off stick lights off"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The plain multicolor LED: a color Rare drew goes dark with the screen; Default (the EC's)
+    /// is left alone, since brightness 0 there could not be handed back.
+    #[test]
+    fn plain_driver_follows_the_screen_only_for_rare_colors() {
+        let root = fake("screen-plain", false);
+        let led = root.join(LED);
+        connector(&root, "card1-eDP-1", "connected", "Off");
+        let t = Instant::now();
+        let mut l = Lights::new(&root, &root.join("lights"));
+        fs::write(led.join("brightness"), "77").unwrap();
+        l.tick(t);
+        assert_eq!(fs::read_to_string(led.join("brightness")).unwrap(), "77", "Default untouched");
+        l.set(Spec { mode: Mode::On, left: [9, 9, 9], right: [9, 9, 9], ..Spec::default() }, t);
+        l.tick(t + Duration::from_secs(1));
+        assert_eq!(fs::read_to_string(led.join("brightness")).unwrap(), "0");
+        connector(&root, "card1-eDP-1", "connected", "On");
+        l.tick(t + Duration::from_secs(2));
+        assert_eq!(fs::read_to_string(led.join("brightness")).unwrap(), "255");
+        assert_eq!(fs::read_to_string(led.join("multi_intensity")).unwrap(), "9 9 9");
         let _ = fs::remove_dir_all(root);
     }
 

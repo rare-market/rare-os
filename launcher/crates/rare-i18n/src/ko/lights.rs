@@ -5,7 +5,7 @@ translate! { lights {
     mode_on: "켜기",
     mode_off: "끄기",
     default_body: "컨트롤러가 출고 상태 그대로 조명을 직접 제어합니다.",
-    on_body: "아래 색상과 효과로 켭니다. 기기가 잠자는 동안에는 꺼집니다.",
+    on_body: "아래 색상과 효과로 켭니다. 화면이 꺼져 있거나 기기가 잠자는 동안에는 꺼집니다.",
     off_body: "Rare OS가 실행되는 동안 항상 꺼져 있습니다.",
     none_body: "이 기기에는 Rare에서 설정할 수 있는 스틱 조명이 없습니다.",
     row_effect: "효과",

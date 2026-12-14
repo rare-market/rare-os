@@ -5,7 +5,7 @@ translate! { lights {
     mode_on: "Ligadas",
     mode_off: "Desligadas",
     default_body: "O controle comanda as próprias luzes, como veio de fábrica.",
-    on_body: "A cor e o efeito abaixo. Apagam enquanto o aparelho dorme.",
+    on_body: "A cor e o efeito abaixo. Apagam com a tela desligada ou enquanto o aparelho dorme.",
     off_body: "Apagadas sempre que o Rare OS estiver em execução.",
     none_body: "Este aparelho não tem luzes nos analógicos que o Rare possa ajustar.",
     row_effect: "Efeito",
