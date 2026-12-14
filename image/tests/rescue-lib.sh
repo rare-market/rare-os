@@ -279,6 +279,15 @@ mix="$T/mix"; rm -rf "$mix"; mk_new "$mix"; rm "$mix/usr/lib/efi/grub2/2.12-43/E
 m="$mix/usr/lib/bootupd/updates/EFI"; mkdir -p "$m/fedora"; touch "$m/fedora/shimx64.efi" "$m/fedora/grubx64.efi"
 eq "find_bootloader: never mixes layouts (new shim + missing GRUB uses the old pair)" "$(rl_find_bootloader "$mix")" "$m/fedora/shimx64.efi $m/fedora/grubx64.efi -"
 
+# MokManager and the fallback from the same shim build
+ex="$T/ex"; rm -rf "$ex"; mk_new "$ex"; sh="$ex/usr/lib/efi/shim/15.8-3/EFI"
+eq "bootloader_extras: none next to shim and BOOTX64" "$(rl_bootloader_extras "$sh/fedora/shimx64.efi" "$sh/BOOT/BOOTX64.EFI")" ""
+touch "$sh/fedora/mmx64.efi" "$sh/BOOT/fbx64.efi"
+eq "bootloader_extras: mmx64 and fbx64 from the same build" "$(rl_bootloader_extras "$sh/fedora/shimx64.efi" "$sh/BOOT/BOOTX64.EFI")" "$sh/fedora/mmx64.efi:EFI/fedora/mmx64.efi
+$sh/BOOT/fbx64.efi:EFI/BOOT/fbx64.efi"
+eq "bootloader_extras: no fallback shim, no fbx64" "$(rl_bootloader_extras "$sh/fedora/shimx64.efi" -)" "$sh/fedora/mmx64.efi:EFI/fedora/mmx64.efi"
+eq "bootloader_extras: no shim, nothing" "$(rl_bootloader_extras "" "")" ""
+
 # ------------------------------------------------------------------ kickstart image ref
 ks="$T/ks.ks"
 printf '%s\n' '%post --erroronfail' 'bootc switch --mutate-in-place --transport registry ghcr.io/rare-market/rare-os:stable' '%end' >"$ks"

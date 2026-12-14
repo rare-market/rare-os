@@ -11,7 +11,6 @@ rl_battery() {
     for p in "$root"/*; do
         [[ -r "$p/type" && "$(cat "$p/type")" == Battery ]] || continue
         [[ "$(cat "$p/scope" 2>/dev/null)" == Device ]] && continue   # a controller or other peripheral, not the system
-        [[ "$(cat "$p/scope" 2>/dev/null)" == Device ]] && continue   # a controller or other peripheral
         cap="$(cat "$p/capacity" 2>/dev/null || true)"
         st="$(cat "$p/status" 2>/dev/null || echo Unknown)"
         [[ "$cap" =~ ^[0-9]+$ ]] && { echo "$cap $st"; return 0; }
@@ -241,6 +240,17 @@ rl_find_bootloader() {
     fi
     [[ -n "$shim" && -n "$grub" ]] || return 0
     echo "$shim $grub ${boot:--}"
+}
+
+# The shim build's other x64 files that sit next to the ones rl_find_bootloader found, as bootupd puts
+# them on the EFI partition: MokManager (mmx64.efi, next to shimx64.efi) and the fallback (fbx64.efi, next to
+# BOOTX64.EFI). They must come from the same shim build: a newer shim refuses an older MokManager or fallback
+# whose SBAT generation it has revoked. $1 = SHIM, $2 = BOOT (or - / empty). Prints "SRC:EFI-PATH" lines.
+rl_bootloader_extras() {
+    local shim="$1" boot="${2:-}"
+    [[ -n "$shim" && -f "${shim%/*}/mmx64.efi" ]] && echo "${shim%/*}/mmx64.efi:EFI/fedora/mmx64.efi"
+    [[ -n "$boot" && "$boot" != - && -f "${boot%/*}/fbx64.efi" ]] && echo "${boot%/*}/fbx64.efi:EFI/BOOT/fbx64.efi"
+    return 0
 }
 
 # The image ref the installer's kickstart tells the installed system to follow ("bootc switch ...

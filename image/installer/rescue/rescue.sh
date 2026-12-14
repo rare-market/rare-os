@@ -423,23 +423,28 @@ opt_bootloader() {
     for ((i = 0; i < DEP_N; i++)); do items+=("$(dep_line "$i")"); done
     pick "Whose boot loader should be put back? (the system that starts next is selected)" 0 "${items[@]}" || return
     sel="$PICK"
+    # never an empty path: rl_find_bootloader "" would look at this stick's own /usr/lib/efi
+    [[ -n "${DEP_DIR[sel]}" && -d "${DEP_DIR[sel]}" ]] || { title "Repair the boot loader"; say "$(kn "$sel")'s files could not be found on the drive. Nothing was changed."; pause; return; }
     files="$(rl_find_bootloader "${DEP_DIR[sel]}")"
     [[ -n "$files" ]] || { title "Repair the boot loader"; say "$(kn "$sel") carries no single shim and GRUB pair Rare Rescue can use. Nothing was changed."; pause; return; }
     read -r shim grub boot <<<"$files"; [[ "$boot" == - ]] && boot=""
+    local extras=() x extra_text=""
+    while IFS= read -r x; do [[ -n "$x" ]] && extras+=("$x") && extra_text+=" ${x##*:}"; done < <(rl_bootloader_extras "$shim" "$boot")
     power_gate 25 || return
     esp_mount ro || { title "Repair the boot loader"; say "The EFI partition would not mount."; pause; return; }
     local note=""
     [[ -f "$ESPMNT/EFI/fedora/grub.cfg" ]] || note="Note: the EFI partition has no EFI/fedora/grub.cfg. This repair does not recreate it, so the system may still not start. The report (option 6) records this."
     umount "$ESPMNT"
     confirm "Rare Rescue will copy $(kn "$sel")'s own boot loader from ${DEP_ID[sel]:0:12} onto the EFI partition:" \
-        "  shim  -> EFI/fedora/shimx64.efi" "  GRUB  -> EFI/fedora/grubx64.efi" "${boot:+  fallback -> EFI/BOOT/BOOTX64.EFI}" "" \
-        "Both files come from the same system, never mixed. Other files on the partition and the firmware's boot entries are not touched. $note" || return
+        "  shim  -> EFI/fedora/shimx64.efi" "  GRUB  -> EFI/fedora/grubx64.efi" "${boot:+  fallback -> EFI/BOOT/BOOTX64.EFI}" \
+        "${extra_text:+  and from the same shim build:$extra_text}" "" \
+        "All files come from the same system, never mixed. Other files on the partition and the firmware's boot entries are not touched. $note" || return
     esp_mount rw || { title "Repair the boot loader"; say "The EFI partition would not mount for writing. Nothing was changed."; pause; return; }
     mkdir -p "$ESPMNT/EFI/fedora" "$ESPMNT/EFI/BOOT"
     # Two phases: every file is copied next to its target and checked first; only then are they renamed into place,
     # one after the other, so a failed copy changes nothing and the pair is swapped as close together as possible.
     local ok=1 pair src dst srcs=() dsts=() k stage="copy"
-    for pair in "$shim:EFI/fedora/shimx64.efi" "$grub:EFI/fedora/grubx64.efi" ${boot:+"$boot:EFI/BOOT/BOOTX64.EFI"}; do
+    for pair in "$shim:EFI/fedora/shimx64.efi" "$grub:EFI/fedora/grubx64.efi" ${boot:+"$boot:EFI/BOOT/BOOTX64.EFI"} ${extras[@]+"${extras[@]}"}; do
         src="${pair%%:*}" dst="$ESPMNT/${pair#*:}"
         if quiet cp "$src" "$dst.rescue-new" && sync && [[ "$(sha256sum <"$src")" == "$(sha256sum <"$dst.rescue-new")" ]]; then
             srcs+=("$src") dsts+=("$dst")
