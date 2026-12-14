@@ -559,13 +559,16 @@ usbiso() {
 #      RESCUE_ONLY ("1 3 7": run only these), RESCUE_DISK_GB (default 24; scenario 4 uses 48),
 #      RESCUE_BOOT_WAIT (s until the stick shows its menu, default 240), RESCUE_ACT_WAIT (s an option gets,
 #      default 180; option 5: RESCUE_SWITCH_WAIT, default 2400), RESCUE_IDLE, BASE_IMAGE-like RESCUE_BASE
-#      (default quay.io/fedora/fedora-bootc:43).
+#      (default quay.io/fedora/fedora-bootc:43), RESCUE_LAYOUT=bootpart (GameOS's, Bazzite's and Rare OS's own
+#      installer layout: a separate, unlabelled ext4 /boot; scenarios 1, 3 and 4) or rootboot (to-disk's layout made
+#      with to-filesystem, where to-disk's loopback refuses), RESCUE_BASE_DISK (a raw disk to start from instead, for example
+#      the drive `usbiso` installed with KEEP_DISK=1: Rare OS's own layout).
 # The key sequences are in menu_do and the CONFIRM/BACK variables: if the menu's flow changes, adjust there.
 # Not run in the environment this was written in (no QEMU or podman): treat the first run as the test of the test.
 rescue() {
     use_vsock
     local iso="${RARE_ISO:?set RARE_ISO to rare-os-installer.iso}" base="${RESCUE_BASE:-quay.io/fedora/fedora-bootc:43}"
-    local gb="${RESCUE_DISK_GB:-24}" ok=0 want="${RESCUE_ONLY:-1 2 3 4 5 6 7}"
+    local gb="${RESCUE_DISK_GB:-24}" ok=0 want="${RESCUE_ONLY:-1 2 3 4 5 6 7}" layout="${RESCUE_LAYOUT:-stock}"
     local disk="$WORK/rescue-disk.raw" usb="$WORK/rescue-usb.raw" sd="$WORK/rescue-sd.raw" pad="$WORK/rescue-pad.sock"
     local CONFIRM="hold:a:3.5" BACK="a" # the confirmation (hold A) and the key that leaves a finished option
     local boot_wait="${RESCUE_BOOT_WAIT:-240}" act_wait="${RESCUE_ACT_WAIT:-180}" switch_wait="${RESCUE_SWITCH_WAIT:-2400}"
@@ -620,13 +623,46 @@ rescue() {
     poweroff_guest() { $H ssh --timeout 30 --cmd 'systemctl poweroff' >/dev/null 2>&1 || true; wait_gone; $H stop; }
 
     # --- disks ---
-    base_disk() { # SIZE_GB -> $disk: a stock fedora-bootc install (xfs), cached per size
-        local c="$WORK/rescue-base-$1.raw"
+    base_disk() { # SIZE_GB -> $disk: a stock fedora-bootc install (xfs), cached per size and layout
+        [[ -n "${RESCUE_BASE_DISK:-}" ]] && { rm -f "$disk"; cp --sparse=always "$RESCUE_BASE_DISK" "$disk"; return; }
+        local c="$WORK/rescue-base-$layout-$1.raw"
         if [[ ! -f "$c" ]]; then
             podman pull "$base" >/dev/null
-            install_disk "$base" "$c" "$1G" xfs
+            case $layout in
+                bootpart) install_bootpart "$base" "$c" "$1G" ;;
+                rootboot) install_bootpart "$base" "$c" "$1G" noboot ;;
+                *) install_disk "$base" "$c" "$1G" xfs ;;
+            esac
         fi
         rm -f "$disk"; cp --sparse=always "$c" "$disk"
+    }
+    # GameOS's, Bazzite's and Rare OS's own installer layout (anaconda): an EFI partition, a separate ext4 /boot with
+    # no label, an xfs root. With "noboot" (RESCUE_LAYOUT=rootboot), /boot stays in the root, as `bootc install to-disk`
+    # lays it out: for hosts where to-disk's --via-loopback refuses ("Device /dev/loopN is mounted", bootc 1.17.1).
+    install_bootpart() { # image disk-file size [noboot]
+        local img="$1" f="$2" lo t="$WORK/bootpart-target" root=p4
+        rm -f "$f"; truncate -s "$3" "$f"
+        # p1 BIOS boot (the image's bootupd also installs GRUB for BIOS), p2 EFI, p3 /boot, p4 root
+        if [[ "${4:-}" == noboot ]]; then
+            sgdisk -n 1:1MiB:+1MiB -t 1:ef02 -n 2:0:+600MiB -t 2:ef00 -n 3:0:0 -t 3:8300 "$f" >/dev/null; root=p3
+        else
+            sgdisk -n 1:1MiB:+1MiB -t 1:ef02 -n 2:0:+600MiB -t 2:ef00 -n 3:0:+1GiB -t 3:8300 -n 4:0:0 -t 4:8300 "$f" >/dev/null
+        fi
+        lo="$(attach "$f")"
+        mkfs.vfat -F 32 "${lo}p2" >/dev/null
+        [[ $root == p4 ]] && mkfs.ext4 -q -F "${lo}p3"
+        # xfsprogs from the image itself (the host may have none)
+        podman run --rm --privileged -v /dev:/dev "$img" mkfs.xfs -q -f "${lo}$root"
+        mkdir -p "$t"; mount "${lo}$root" "$t"; mkdir -p "$t/boot"
+        [[ $root == p4 ]] && mount "${lo}p3" "$t/boot"
+        mkdir -p "$t/boot/efi"; mount "${lo}p2" "$t/boot/efi"
+        podman run --rm --privileged --pid=host --security-opt label=type:unconfined_t \
+            -v /dev:/dev -v "$STORAGE:/var/lib/containers/storage" -v "$WORK:/output" -v "$t:/target" \
+            "$img" bootc install to-filesystem --skip-fetch-check --generic-image \
+            --root-ssh-authorized-keys /output/id.pub "${KARGS[@]}" /target
+        local rc=$?
+        umount -R "$t"; losetup -d "$lo"
+        (( rc == 0 )) || { rm -f "$f"; return 1; }
     }
     attach() { local lo; lo="$(losetup -fP --show "$1")"; udevadm settle 2>/dev/null || true; sleep 1; echo "$lo"; }
     small_disks() { # a FAT USB drive and an SD card, each with a file
