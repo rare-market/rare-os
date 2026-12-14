@@ -60,10 +60,28 @@ class Mapping(unittest.TestCase):
         m.feed(PAD, KEY, 304, 1, 0.0)
         self.assertEqual(m.feed(PAD, KEY, 304, 0, 2.99), ["a"])
 
-    def test_late_release_without_tick_is_not_a(self):
+    def test_late_release_without_tick_is_ahold(self):
         m = mapper()
         m.feed(PAD, KEY, 304, 1, 0.0)
-        self.assertEqual(m.feed(PAD, KEY, 304, 0, 3.5), [])
+        self.assertEqual(m.feed(PAD, KEY, 304, 0, 3.5), ["ahold"])
+        self.assertEqual(m.feed(PAD, KEY, 304, 0, 3.6), [])
+
+    def test_unplug_while_a_held_does_not_leave_a_stuck_hold(self):
+        m = mapper()
+        m.add_device(9, True)
+        m.feed(PAD, KEY, 304, 1, 0.0)
+        m.remove_device(PAD)
+        self.assertEqual(m.tick(5.0), [])
+        self.assertIsNone(m.deadline())
+        m.feed(9, KEY, 304, 1, 6.0)
+        self.assertEqual(m.feed(9, KEY, 304, 0, 6.1), ["a"])
+
+    def test_unplug_while_direction_held_stops_repeating(self):
+        m = mapper()
+        m.feed(PAD, ri.EV_ABS, 17, 1, 0.0)
+        m.remove_device(PAD)
+        self.assertEqual(m.tick(10.0), [])
+        self.assertIsNone(m.deadline())
 
     def test_other_buttons_and_keys(self):
         m = mapper()

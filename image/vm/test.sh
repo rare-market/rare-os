@@ -64,6 +64,21 @@ to_guest() {
     scp -i "$RARE_VM_KEY" "${via[@]}" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$1" "$host:$2"
 }
 
+# The installer stick opens Rare Rescue first (image/installer/rescue), which waits for a pad or keyboard. Tests
+# that run the erase-and-install flow press "Erase and install" on a virtual pad (vpad.py): down x6, A, then hold A.
+# The sequence is sent now and then until the installer's own countdown has taken over (keys sent before the menu is
+# up are lost, and once it is gone nothing reads them), and it can only reach item 7 with all six presses.
+ERASE_PAD="${ERASE_PAD:-$WORK/erase-pad.sock}"
+menu_pad_up() {
+    rm -f "$ERASE_PAD"
+    nohup python3 "$HERE/vpad.py" serve "$ERASE_PAD" > "$WORK/erase-pad.dev" 2> "$WORK/erase-pad.log" &
+    for _ in $(seq 1 50); do [[ -S "$ERASE_PAD" ]] && break; sleep 0.1; done
+    export RARE_VM_PAD; RARE_VM_PAD="$(head -1 "$WORK/erase-pad.dev")"
+    [[ -e "$RARE_VM_PAD" ]] || { echo "no virtual pad (needs root and /dev/uinput)"; return 1; }
+}
+menu_pad_erase() { python3 "$HERE/vpad.py" send "$ERASE_PAD" down wait:0.4 down wait:0.4 down wait:0.4 down wait:0.4 down wait:0.4 down wait:0.4 a wait:3 hold:a:3.5 2>/dev/null || true; }
+menu_pad_down() { python3 "$HERE/vpad.py" send "$ERASE_PAD" quit 2>/dev/null || true; unset RARE_VM_PAD; }
+
 install_disk() { # image disk-file size filesystem
     local img="$1" disk="$2" size="$3" fs="$4"
     rm -f "$disk"; truncate -s "$size" "$disk"
@@ -462,11 +477,14 @@ usbiso() {
     # (QEMU's boot order outranks the firmware's): QEMU stops at the restart instead.
     [[ "${RARE_VM_ISO_FIRST:-0}" == 1 ]] && export RARE_VM_NO_REBOOT=1
     $H stop
+    menu_pad_up || { check "virtual pad" 0; return 1; }
     python3 -c "import sys; sys.path.insert(0, '$HERE'); import harness; harness.start('$nvme')"
     t0=$(date +%s); n=0
     local installed=0
     while :; do
         n=$((n + 1)); $H shot --out "$OUT/$name-1-install-$(printf %03d $n).png" >/dev/null 2>&1 || true
+        # Rare Rescue's menu first: pick "Erase and install" (item 7) every ~minute for the first 15 minutes
+        (( n % 12 == 0 && n <= 180 )) && menu_pad_erase
         if ! python3 -c "import sys; sys.path.insert(0, '$HERE'); import harness; sys.exit(0 if harness.running() else 1)"; then
             echo "QEMU stopped at the installer's restart after $(( $(date +%s) - t0 )) s"; installed=2; break
         fi
@@ -694,15 +712,16 @@ rescue() {
         echo "::group::rescue 4: option 5 switches a GameOS layout to Rare OS and keeps the files"
         base_disk 48
         $H boot --disk "$disk" --name rescue-prep --out "$OUT" --wait-ssh 1200 || ok=1
-        $H ssh --cmd "sed -e 's/^ID=.*/ID=playtron/' -e 's/^NAME=.*/NAME=\"Playtron GameOS\"/' -e 's/^PRETTY_NAME=.*/PRETTY_NAME=\"Playtron GameOS\"/' /usr/lib/os-release > /tmp/os-release; rm -f /etc/os-release; cp /tmp/os-release /etc/os-release; mkdir -p /var/home/playtron; echo kept > /var/home/playtron/KEEP-ME.txt; cat /etc/os-release | head -3; ostree admin status"
+        # A GameOS-like layout: the owner's home in /var/home/playtron. /etc/os-release is left alone (a changed
+        # copy would be carried into the Rare OS deployment by ostree's /etc merge and make it look like GameOS).
+        $H ssh --cmd "mkdir -p /var/home/playtron; echo kept > /var/home/playtron/KEEP-ME.txt; head -3 /usr/lib/os-release; ostree admin status"
         poweroff_guest
         stick_session switch "$switch_wait" down down down down a wait:3 "$CONFIRM"
         if boot_disk switch; then
-            $H ssh --timeout 120 --cmd 'grep ^NAME= /etc/os-release; echo KEEP=$(cat /var/home/playtron/KEEP-ME.txt 2>&1); echo DEPLOYS=$(ostree admin status | grep -cE "[0-9a-f]{64}\.[0-9]+"); echo ENTRIES=$(ls /boot/loader/entries | wc -l); grep -l playtron /ostree/deploy/*/deploy/*/etc/os-release 2>/dev/null; ostree admin status' | tee "$OUT/rescue-switch-after.txt"
+            $H ssh --timeout 120 --cmd 'grep ^NAME= /usr/lib/os-release; echo KEEP=$(cat /var/home/playtron/KEEP-ME.txt 2>&1); echo DEPLOYS=$(ostree admin status | grep -cE "[0-9a-f]{64}\.[0-9]+"); echo ENTRIES=$(ls /boot/loader/entries | wc -l); ostree admin status' | tee "$OUT/rescue-switch-after.txt"
             check "4 option 5: Rare OS boots" "$(grep -q '^NAME=.*Rare' "$OUT/rescue-switch-after.txt" && echo 1)"
             check "4 option 5: the files in /var/home are still there" "$(grep -q '^KEEP=kept' "$OUT/rescue-switch-after.txt" && echo 1)"
             check "4 option 5: the old system is still a deployment and a boot entry" "$(awk -F= '/^DEPLOYS=/{d=$2} /^ENTRIES=/{e=$2} END{print (d>=2 && e>=2) ? 1 : 0}' "$OUT/rescue-switch-after.txt")"
-            check "4 option 5: the old system's /etc still says GameOS" "$(grep -q 'os-release' "$OUT/rescue-switch-after.txt" && echo 1)"
         else check "4 option 5: Rare OS boots" 0; fi
         $H stop; echo "::endgroup::"
     fi

@@ -249,6 +249,10 @@ eq "deploy_kind: GameOS from usr/lib/os-release" "$(rl_deploy_kind "$d2")" "Game
 eq "deploy_kind: nothing readable" "$(rl_deploy_kind "$sr")" "other:unknown"
 d3="$T/d3"; mkdir -p "$d3/usr/etc"; printf 'ID=fedora\nPRETTY_NAME="Fedora Linux 43"\n' >"$d3/usr/etc/os-release"
 eq "deploy_kind: usr/etc/os-release is the last resort" "$(rl_deploy_kind "$d3")" "other:Fedora Linux 43"
+d4="$T/d4"; mkdir -p "$d4/etc" "$d4/usr/lib"
+printf 'NAME="Rare OS"\nID=bazzite\n' >"$d4/usr/lib/os-release"
+printf 'NAME="Playtron GameOS"\nID=playtron-os\n' >"$d4/etc/os-release"   # a /etc copy kept from the old system
+eq "deploy_kind: the image's usr/lib/os-release wins over a carried-over /etc copy" "$(rl_deploy_kind "$d4")" "Rare OS"
 eq "deploy_osname" "$(rl_deploy_osname "$d1")" "default"
 eq "deploy_osname: another stateroot" "$(rl_deploy_osname "/x/ostree/deploy/playtron/deploy/$H1.0")" "playtron"
 
@@ -303,6 +307,24 @@ rule_lib="$(grep -c 'readlink -f "\$d" | grep -qE "/usb|/mmc"' "$LIB")"
 rule_cfg="$(grep -c 'readlink -f "\$d" | grep -qE "/usb|/mmc"' "$CFG")"
 eq "drift: the /usb|/mmc path rule is in both" "$rule_lib/$rule_cfg" "1/1"
 : "$pat"
+
+# ------------------------------------------------------------------ review fixes
+mk_ps 60 Discharging; echo Device >"$ps/BAT0/scope"
+eq "battery: a peripheral battery (scope Device) is not the system battery" "$(rl_battery "$ps")" "none"
+ge2="$T/lastvar.env"; printf '# GRUB Environment Block\nonly=1\n' >"$ge2"
+rl_grubenv_set "$ge2" only -unset; rc=$?
+eq "grubenv_set: removing the last variable works (rc)" "$rc" "0"
+eq "grubenv_set: ...and leaves a 1024-byte block without it" "$(wc -c <"$ge2" | tr -d ' ') $(rl_grubenv_get "$ge2" only)" "1024 "
+ge3="$T/missing.env"; rl_grubenv_set "$ge3" boot_counter -unset; rc=$?
+eq "grubenv_set: unsetting in a missing file works (rc)" "$rc" "0"
+eq "grubenv_set: no temporary file is left behind" "$(ls "$T" | grep -c 'rescue\.')" "0"
+real="$T/real.env"; link="$T/link.env"; printf '# GRUB Environment Block\nx=1\n' >"$real"
+if ln -s "$real" "$link" 2>/dev/null && [[ -L "$link" ]]; then
+    rl_grubenv_set "$link" y 2
+    eq "grubenv_set: a symlinked grubenv stays a symlink and the target changes" "$([[ -L "$link" ]] && echo link) $(rl_grubenv_get "$real" y)" "link 2"
+else skipped "grubenv_set symlink (no real symlinks here)"; fi
+st="* default $H1.0 (pending, finalization locked)"
+eq "ostree_deployments: a multi-word flag has no space" "$(rl_ostree_deployments "$st")" "0 $H1.0 booted,pending,finalization_locked"
 
 echo
 echo "rescue-lib: $pass passed, $fail failed, $skip skipped"
