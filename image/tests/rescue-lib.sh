@@ -314,6 +314,18 @@ w="$(printf 'one two three four five six seven eight nine ten' | rl_wrap 20)"
 eq "wrap: breaks at spaces within the width" "$(awk '{ if (length($0) > 20) bad = 1 } END { print bad + 0 }' <<<"$w")" "0"
 eq "wrap: keeps all words" "$(tr -s ' \n' '  ' <<<"$w" | sed 's/ *$//')" "one two three four five six seven eight nine ten"
 eq "wrap: a short line is unchanged" "$(echo "hello" | rl_wrap)" "hello"
+eq "wrap: a short indented line keeps its indentation" "$(echo "  shim  -> EFI/fedora/shimx64.efi" | rl_wrap 108)" "  shim  -> EFI/fedora/shimx64.efi"
+eq "wrap: an empty line stays" "$(printf 'a\n\nb\n' | rl_wrap 20 | wc -l | tr -d ' ')" "3"
+eq "wrap: a word longer than the width is cut" "$(echo "abcdefghij" | rl_wrap 4)" "abcd
+efgh
+ij"
+# the installer environment has no fold: rl_wrap must not need it
+mkdir -p "$T/onlyawk"; ln -sf "$(command -v awk)" "$T/onlyawk/awk"
+nofold="$(PATH="$T/onlyawk" "$BASH" -c ". '$LIB'; command -v fold >/dev/null && echo FOLD-FOUND; printf 'one two three four five six seven\n' | rl_wrap 10")"
+eq "wrap: works without fold" "$nofold" "one two
+three four
+five six
+seven"
 
 # ------------------------------------------------------------------ drift: the installer's exclusion list
 pat='loop\*|ram\*|zram\*|sr\*|dm-\*|md\*|mmcblk\*|nbd\*|fd\*|zd\*'

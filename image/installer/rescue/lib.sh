@@ -264,5 +264,23 @@ rl_ks_imgref() {
     grep -h 'bootc switch ' "$@" 2>/dev/null | awk '{print $NF}' | tail -1
 }
 
-# Text wrapped to the console: $1 = width.
-rl_wrap() { fold -s -w "${1:-108}"; }
+# Text wrapped to the console at spaces: $1 = width. awk, not fold: the installer environment (anaconda's
+# stage2) has no fold, and `fold | sed` there printed nothing, so every sentence of the menu was blank.
+# A line that fits is printed as it is (indentation kept); a longer one is re-flowed word by word, and a
+# word longer than the width is cut.
+rl_wrap() {
+    awk -v w="${1:-108}" '
+        length($0) <= w { print; next }
+        {
+            n = split($0, a, " "); line = ""
+            for (i = 1; i <= n; i++) {
+                word = a[i]
+                while (length(word) > w) { if (line != "") { print line; line = "" } print substr(word, 1, w); word = substr(word, w + 1) }
+                if (word == "") continue
+                if (line == "") line = word
+                else if (length(line) + 1 + length(word) <= w) line = line " " word
+                else { print line; line = word }
+            }
+            if (line != "") print line
+        }'
+}
