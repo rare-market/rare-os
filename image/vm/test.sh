@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rare OS VM tests. Run as root on a Linux host with podman and QEMU (CI runner or the build machine).
+# Rare OS VM tests. Run as root on a Linux host with podman and QEMU (a CI runner or a build machine).
 #
 #   image/vm/test.sh fresh    install the image to a disk, boot it, wait for the launcher,
 #                             then run game mode under headless gamescope (gamescope-focus.sh)

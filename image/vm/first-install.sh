@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The first-install walk: a new owner's whole first hour in a VM, with a pad and no keyboard.
-# Run as root on a Linux host with KVM, QEMU, OVMF and socat (the build machine).
+# Run as root on a Linux host with KVM, QEMU, OVMF and socat.
 #
 #   first-install.sh iso ARCHIVE OUT      build the installer ISO from an oci-archive of the image
 #                                        (podman + bootc-image-builder with image/installer/config.toml,
