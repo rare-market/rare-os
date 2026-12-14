@@ -2,6 +2,9 @@
 
 Three ways in, easiest first. All three are undoable.
 
+Device won't start, stops at the boot screen, or is stuck on an update screen? The stick also has a repair
+mode that erases nothing unless you pick that option: see [RESCUE.md](RESCUE.md).
+
 | | Switch in place | USB installer | From the image builder (developers) |
 |---|---|---|---|
 | For | SuiPlay0X1 on GameOS, Bazzite, Fedora Atomic | Any x86_64 handheld or PC, any OS | Testing on a Linux build machine or in CI |
@@ -282,6 +285,9 @@ A browser-only flasher is not possible: WebUSB cannot write to USB storage stick
 block the mass-storage class), so one of the apps above is needed.
 
 ### Install
+
+The stick opens in **Rare Rescue**, a repair menu, first; the erase-and-install is its last repair option
+("Erase and install Rare OS"). See [RESCUE.md](RESCUE.md).
 
 1. Power off the handheld. Plug the stick into a USB-C port.
 2. Open the firmware boot menu and pick the USB stick (below).
