@@ -35,12 +35,17 @@ jobs:
 
       - name: System deps
         timeout-minutes: 15
+        # Only what the three workspaces below link or load: D-Bus (desktop pads, Bluetooth), udev (USB keys),
+        # libclang (bindgen), xkbcommon and Wayland (the render engine), and the emoji font its text tests draw.
+        # WebKitGTK, appindicator, librsvg and xdo belong to the Tauri app (src-tauri), which this job does not
+        # build; with them apt fetched about 170 packages and could run past the timeout on a slow mirror.
         run: |
+          echo 'set man-db/auto-update false' | sudo debconf-communicate >/dev/null 2>&1 || true
+          sudo rm -f /var/lib/man-db/auto-update
           APT="-o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20"
           sudo apt-get $APT update
           sudo apt-get $APT install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libudev-dev \
-            libssl-dev libxdo-dev build-essential pkg-config libdbus-1-dev perl libclang-dev \
+            libudev-dev libssl-dev build-essential pkg-config libdbus-1-dev perl libclang-dev \
             libxkbcommon-dev libwayland-dev fonts-noto-color-emoji
 
       - uses: dtolnay/rust-toolchain@stable
