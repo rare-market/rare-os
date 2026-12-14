@@ -20,14 +20,127 @@
 # survives a reboot (a launcher build kept on the device until the next image ships it). The runtime
 # file wins over the config file, which wins over RARE_LAUNCHER_BIN, the session-wide default. A path
 # that is not executable is ignored, so a missing build falls back to /usr/bin/rare-launcher.
+#
+# Watchdog (a black panel with the stick rings lit and nothing coming back). gamescope-
+# session-plus waits only for this script, so a compositor that died under a launcher that did not
+# exit left the session up and the panel black (the console behind it, cursor off) for good. A
+# background loop here, every RARE_SESSION_POLL (2) s:
+#   - gamescope gone: the session service is stopped, so sddm (Relogin=true) starts a new one;
+#   - the native launcher hung: it writes "<pid> <n>" to $XDG_RUNTIME_DIR/rare-launcher-alive at
+#     least every 20 s from its event loop (launcher/native/src/main.rs); no change for
+#     RARE_LAUNCHER_HANG_S (90) s of watchdog time (suspend does not count) and it is killed after
+#     its threads' kernel wait points are recorded, and it starts again (native, not the web
+#     launcher). A second hang within 20 minutes restarts the whole session (a fresh gamescope:
+#     a compositor that stopped taking frames hangs every launcher); a third counts as a crash
+#     (rare-launcher-native-run: the web launcher until reboot), so nothing loops.
+# A launcher that writes no heartbeat (the web launcher, an older build) is never killed.
+# Every action is one line in ~/.local/state/rare/events.log (rare-power event), which
+# Settings > System > Support shows. GAMESCOPE pid: RARE_GAMESCOPE_PID (tests), else the process
+# of /usr/bin/gamescope in this service's cgroup; children get it in RARE_GAMESCOPE_PID too
+# (rare-launcher-exit tells a launcher that lost its display from one that crashed).
+# Test hooks: RARE_SESSION_SERVICE, RARE_SESSION_POLL, RARE_LAUNCHER_HANG_S, RARE_POWER.
 
 run="${XDG_RUNTIME_DIR:-/tmp}"
 flag="$run/rare-launcher-restart"
 rm -f "$flag"
 rare_appid=1380012613
 # The service this runs in (gamescope-session-plus@rare.service), for BindsTo.
-service=$(sed -n 's|^0::.*/\([^/]*\.service\)$|\1|p' /proc/self/cgroup 2>/dev/null)
+service=${RARE_SESSION_SERVICE:-$(sed -n 's|^0::.*/\([^/]*\.service\)$|\1|p' /proc/self/cgroup 2>/dev/null)}
 n=0
+power=${RARE_POWER:-/usr/libexec/rare/rare-power}
+event() { "$power" event "$@" 2>/dev/null || true; }
+
+# alive <pid> [exe]: running (not a zombie), and still that program when exe is given.
+alive() {
+    local st
+    [[ $1 =~ ^[0-9]+$ ]] || return 1
+    read -r st <"/proc/$1/stat" 2>/dev/null || return 1
+    st=${st##*) } st=${st%% *}
+    [[ -n $st && $st != Z && $st != X ]] || return 1
+    [[ -z ${2:-} || $(readlink "/proc/$1/exe" 2>/dev/null) == *"$2" ]]
+}
+
+find_gamescope() {
+    local cg p
+    cg=$(sed -n 's|^0::||p' /proc/self/cgroup 2>/dev/null)
+    [[ -n $cg && -r /sys/fs/cgroup$cg/cgroup.procs ]] || return 1
+    while read -r p; do
+        alive "$p" /gamescope && { echo "$p"; return 0; }
+    done <"/sys/fs/cgroup$cg/cgroup.procs"
+    return 1
+}
+
+# Ends this session: the service stops (every process in it), sddm logs in again.
+end_session() {
+    event session-restart "$1"
+    echo "rare-session-client: $1: restarting the session" >&2
+    if [[ -n $service ]] && systemctl --user --no-block stop "$service" 2>/dev/null; then
+        return
+    fi
+    alive "${RARE_GAMESCOPE_PID:-}" && kill -KILL "$RARE_GAMESCOPE_PID" 2>/dev/null
+    alive "${hb_pid:-}" && kill -KILL "$hb_pid" 2>/dev/null
+    kill -TERM "$$" 2>/dev/null
+}
+
+# The threads' states and kernel wait points: "main D dma_fence_default_wait; 3 threads in D".
+stacks() {
+    local t st w main="" d=0
+    for t in /proc/"$1"/task/*; do
+        read -r st <"$t/stat" 2>/dev/null
+        st=${st##*) } st=${st%% *}
+        w=$(cat "$t/wchan" 2>/dev/null)
+        [[ ${t##*/} == "$1" ]] && main="main $st ${w:-0}"
+        [[ $st == D ]] && d=$((d + 1))
+    done
+    echo "${main:-main gone}; $d thread(s) in D"
+}
+
+watchdog() {
+    local poll=${RARE_SESSION_POLL:-2} limit=${RARE_LAUNCHER_HANG_S:-90} hb="$run/rare-launcher-alive"
+    local last="" quiet=0 line t poll_ms limit_ms
+    # Whole milliseconds once, so the loop itself forks nothing but its sleep.
+    poll_ms=$(awk -v p="$poll" 'BEGIN { printf "%d", p * 1000 }') limit_ms=$((limit * 1000))
+    while sleep "$poll"; do
+        if [[ -n ${RARE_GAMESCOPE_PID:-} ]] && ! alive "$RARE_GAMESCOPE_PID"; then
+            end_session "gamescope exited under the launcher"
+            return
+        fi
+        line=""
+        [[ -r $hb ]] && read -r line <"$hb"
+        hb_pid=${line%% *}
+        if [[ -z $line || $line != "$last" ]] || ! alive "$hb_pid"; then
+            last=$line quiet=0
+            continue
+        fi
+        # Watchdog time, not the clock: a suspend in between counts as one poll.
+        quiet=$((quiet + poll_ms))
+        ((quiet >= limit_ms)) || continue
+        # The hangs of the last 20 minutes, this one included (the file outlives a session).
+        t=$(date +%s)
+        echo "$t" >>"$run/rare-launcher-hangs"
+        local recent
+        recent=$(awk -v t="$t" '$1 > t - 1200' "$run/rare-launcher-hangs" | wc -l)
+        event launcher-hung "pid $hb_pid, no heartbeat for $((quiet / 1000)) s, $(stacks "$hb_pid"), hang $recent in 20 min"
+        if ((recent == 2)); then
+            end_session "the launcher hung twice in 20 minutes"
+            return
+        fi
+        # The first: native again. A third: no flag, so it counts as a crash.
+        ((recent == 1)) && touch "$run/rare-launcher-hung"
+        kill -KILL "$hb_pid" 2>/dev/null
+        last="" quiet=0
+    done
+}
+
+if [[ -z ${RARE_GAMESCOPE_PID:-} ]]; then
+    RARE_GAMESCOPE_PID=$(find_gamescope) || RARE_GAMESCOPE_PID=""
+fi
+export RARE_GAMESCOPE_PID
+rm -f "$run/rare-launcher-hung"
+event session-start "gamescope ${RARE_GAMESCOPE_PID:-not found}"
+watchdog &
+watchdog_pid=$!
+trap 'kill "$watchdog_pid" 2>/dev/null' EXIT
 
 while :; do
     bin="${RARE_LAUNCHER_BIN:-/usr/bin/rare-launcher}"

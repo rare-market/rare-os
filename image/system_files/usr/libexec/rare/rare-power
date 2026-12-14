@@ -1,0 +1,145 @@
+#!/usr/bin/bash
+# Rare OS power and display record, and the backlight across suspend (a black panel
+# with the stick rings lit, in an unknown state). Settings > System > Support shows the record
+# (launcher/crates/rare-system/src/events.rs), so nobody has to be asked for logs.
+#
+#   rare-power event <kind> [detail...]   one line in the record: /var/lib/rare/events.log as
+#                                          root, $XDG_STATE_HOME/rare/events.log as a user
+#   rare-power sleep pre|post <type>       /usr/lib/systemd/system-sleep/rare-power
+#   rare-power backlight-check             a few seconds after a resume (systemd-run timer)
+#   rare-power gpu-reset <detail>          udev, 60-rare-gpu-reset.rules: amdgpu reset a hung GPU
+#
+# A line is `<unix seconds> <kind> <detail>`; rare-fand writes boot, screen-off and screen-on to
+# the same file (image/rare-fand/src/events.rs). Past 32 KB the newest 200 lines are kept.
+#
+# The backlight: before sleep each /sys/class/backlight/* value is saved; after resume a panel
+# left at 0 gets it back. A value that is not 0 is never changed here (the launcher's idle dim
+# restores its own level on resume through logind). Five seconds later, when gamescope has lit the
+# panel again, a backlight whose hardware level (actual_brightness) is still 0 is written again.
+#
+# Test hooks: RARE_SYSFS (/sys), RARE_EVENTS (the record), RARE_POWER_RUN (/run/rare/power),
+# RARE_POWER_NO_TIMER=1 (no delayed check), RARE_NOW (the clock, unix seconds).
+set -uo pipefail
+SYS="${RARE_SYSFS:-/sys}"
+RUN="${RARE_POWER_RUN:-/run/rare/power}"
+
+events_file() {
+    if [[ -n "${RARE_EVENTS:-}" ]]; then
+        echo "$RARE_EVENTS"
+    elif [[ $EUID == 0 ]]; then
+        echo /var/lib/rare/events.log
+    else
+        echo "${XDG_STATE_HOME:-$HOME/.local/state}/rare/events.log"
+    fi
+}
+
+now() { echo "${RARE_NOW:-$(date +%s)}"; }
+
+# event <kind> [detail...]: never fails the caller.
+event() {
+    local f kind="$1"
+    shift
+    f="$(events_file)"
+    mkdir -p "${f%/*}" 2>/dev/null || return 0
+    if [[ -f "$f" ]] && (($(stat -c %s "$f" 2>/dev/null || echo 0) > 32768)); then
+        tail -n 200 "$f" >"$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f"
+    fi
+    local detail="$*"
+    detail="${detail//[$'\n\r\t']/ }"
+    printf '%s %s%s\n' "$(now)" "$kind" "${detail:+ $detail}" >>"$f" 2>/dev/null || true
+}
+
+read1() { local v; read -r v <"$1" 2>/dev/null && echo "$v"; }
+
+# The panels and displays: "eDP-1 connected On enabled".
+panels() {
+    local c out=""
+    for c in "$SYS"/class/drm/card*-*; do
+        [[ -r "$c/status" ]] || continue
+        [[ "$(read1 "$c/status")" == connected ]] || continue
+        out+="${out:+, }${c##*/card[0-9]-} $(read1 "$c/dpms") $(read1 "$c/enabled")"
+    done
+    echo "${out:-no display}"
+}
+
+backlight_pre() {
+    local b
+    mkdir -p "$RUN" || return 0
+    for b in "$SYS"/class/backlight/*; do
+        [[ -r "$b/brightness" ]] || continue
+        read1 "$b/brightness" >"$RUN/backlight-${b##*/}"
+    done
+}
+
+# backlight_post [late]: prints what it saw and did, one word list per backlight.
+backlight_post() {
+    local late="${1:-}" b name saved cur act out=""
+    for b in "$SYS"/class/backlight/*; do
+        [[ -r "$b/brightness" ]] || continue
+        name="${b##*/}"
+        saved="$(read1 "$RUN/backlight-$name")"
+        cur="$(read1 "$b/brightness")"
+        act="$(read1 "$b/actual_brightness")"
+        local did=""
+        if [[ "$cur" == 0 && "${saved:-0}" =~ ^[0-9]+$ && "${saved:-0}" -gt 0 ]]; then
+            echo "$saved" >"$b/brightness" 2>/dev/null && did=" restored ${saved}" || did=" restore failed"
+        elif [[ -n "$late" && "$act" == 0 && "$cur" =~ ^[0-9]+$ && "$cur" -gt 0 ]]; then
+            # The kernel holds a level the panel does not show: write it again.
+            echo "$cur" >"$b/brightness" 2>/dev/null && did=" rewritten ${cur}" || did=" rewrite failed"
+        fi
+        out+="${out:+, }${name} ${saved:-?}>${cur:-?}/${act:-?}${did}"
+    done
+    echo "${out:-no backlight}"
+}
+
+case "${1:-}" in
+event)
+    shift
+    [[ -n "${1:-}" ]] || { echo "usage: rare-power event <kind> [detail...]" >&2; exit 2; }
+    event "$@"
+    ;;
+sleep)
+    type="${3:-suspend}"
+    case "${2:-}" in
+    pre)
+        mkdir -p "$RUN"
+        now >"$RUN/slept-at"
+        backlight_pre
+        event "$type" "screen $(panels)"
+        ;;
+    post)
+        at="$(read1 "$RUN/slept-at")"
+        slept=""
+        [[ "$at" =~ ^[0-9]+$ ]] && slept="after $(($(now) - at)) s, "
+        fails="$(read1 "$SYS/power/suspend_stats/fail")"
+        bl="$(backlight_post)"
+        event resume "${slept}${type}, backlight ${bl}, screen $(panels)${fails:+, failed suspends ${fails}}"
+        if [[ -z "${RARE_POWER_NO_TIMER:-}" ]] && command -v systemd-run >/dev/null; then
+            systemd-run --quiet --collect --no-block --on-active=5 --unit="rare-backlight-check-$(now)" \
+                /usr/libexec/rare/rare-power backlight-check >/dev/null 2>&1 || true
+        fi
+        ;;
+    esac
+    ;;
+backlight-check)
+    bl="$(backlight_post late)"
+    # Only worth a line when something was wrong.
+    [[ "$bl" == *restored* || "$bl" == *rewritten* || "$bl" == *failed* ]] && event backlight "5 s after resume: ${bl}, screen $(panels)"
+    exit 0
+    ;;
+gpu-reset)
+    shift
+    # devcoredump: only the GPU's (Wi-Fi firmware dumps come this way too).
+    if [[ "${1:-}" == coredump=* ]]; then
+        dev="${1#coredump=}"
+        drv="$(readlink -f "$SYS/class/devcoredump/$dev/failing_device/driver" 2>/dev/null)"
+        [[ "${drv##*/}" == amdgpu ]] || exit 0
+    fi
+    event gpu-reset "$* screen $(panels)"
+    ;;
+*)
+    sed -n '2,13p' "$0" >&2
+    exit 2
+    ;;
+esac
+exit 0

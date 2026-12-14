@@ -12,6 +12,12 @@ run=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 rm -f "$D/.restart-pending"
 "$D/rare-launcher-native" "$@" >>"$D/native.log" 2>&1
 rc=$?
+# The image's classifier (rare-launcher-exit): a launcher that lost gamescope ends the session
+# rather than falling back, and one the session's hang watchdog killed starts again.
+why=""
+[[ -x /usr/libexec/rare/rare-launcher-exit ]] && why=$(/usr/libexec/rare/rare-launcher-exit preview "$rc" 2>/dev/null)
+[[ $why == display ]] && { echo "[$(date +%T)] native exited $rc: gamescope is gone" >>"$D/native.log"; exit $rc; }
+[[ $why == hung ]] && rc=143
 case $rc in
 0 | 130 | 143) ;;
 *)

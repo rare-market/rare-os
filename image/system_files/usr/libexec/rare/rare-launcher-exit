@@ -1,0 +1,48 @@
+#!/usr/bin/bash
+# rare-launcher-exit <name> <rc>: why a launcher ended, for its runner (rare-launcher-native-run,
+# ~/rare-native/run.sh). Prints one word and records anything but a normal exit in
+# ~/.local/state/rare/events.log (rare-power event), which Settings > System > Support shows:
+#   ok        0, SIGINT, SIGTERM: an update restart or a quit. Start it again.
+#   display   gamescope is gone (RARE_GAMESCOPE_PID from rare-session-client): the launcher lost its
+#             display, it did not crash. Do not start it again here: the session ends and sddm
+#             starts a new one (a native launcher that lost its display used to be swapped for the
+#             web launcher until reboot).
+#   hung      rare-session-client's watchdog killed it for a hang ($XDG_RUNTIME_DIR/rare-launcher-
+#             hung, which this removes). Start it again, native.
+#   crash     anything else. The runner falls back.
+run=${XDG_RUNTIME_DIR:-/tmp}
+power=${RARE_POWER:-/usr/libexec/rare/rare-power}
+name=${1:-launcher} rc=${2:-0}
+
+# Seen on the published image (a container, gamescope --backend headless): when gamescope dies the
+# native launcher gets an X IO error and exits 0 at once, and started again it aborts (134, "event
+# loop: XOpenDisplayFailed"), which used to read as a crash.
+gamescope_gone() {
+    local p=${RARE_GAMESCOPE_PID:-} st
+    if [[ $p =~ ^[0-9]+$ ]]; then
+        st=$(sed -E 's/.*\) (.).*/\1/' "/proc/$p/stat" 2>/dev/null)
+        [[ -z $st || $st == Z || $st == X ]]
+        return
+    fi
+    # No pid: the X display (gamescope's Xwayland) no longer answering says the same.
+    [[ -n ${DISPLAY:-} ]] && command -v xprop >/dev/null || return 1
+    ! timeout 3 xprop -root -display "$DISPLAY" _NET_SUPPORTED >/dev/null 2>&1
+}
+
+how() { (($1 > 128)) && echo "signal $(($1 - 128))${2:+ $2}" || echo "exit $1"; }
+
+if [[ -e $run/rare-launcher-hung ]]; then
+    rm -f "$run/rare-launcher-hung"
+    echo hung
+elif [[ $rc == 0 || $rc == 130 || $rc == 143 ]]; then
+    echo ok
+elif gamescope_gone; then
+    "$power" event launcher-exit "$name $(how "$rc"): gamescope is gone, the session restarts" 2>/dev/null
+    echo display
+else
+    sig=""
+    case $rc in 134) sig="(abort)" ;; 136) sig="(fpe)" ;; 137) sig="(killed)" ;; 139) sig="(segfault)" ;; esac
+    "$power" event launcher-crash "$name $(how "$rc" "$sig")" 2>/dev/null
+    echo crash
+fi
+exit 0

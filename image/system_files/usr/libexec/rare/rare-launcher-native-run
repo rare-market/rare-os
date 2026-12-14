@@ -1,21 +1,39 @@
 #!/usr/bin/bash
 # The native Rare launcher (Rust, /usr/libexec/rare/native), the default launcher of the Rare OS
 # session: sessions.d/rare sets RARE_LAUNCHER_BIN to this script and rare-session-client runs it.
-# A normal exit (0, SIGINT, SIGTERM) starts it again. A crash puts the web launcher
-# (/usr/bin/rare-launcher) in $XDG_RUNTIME_DIR/rare-launcher-bin, which is gone at the next boot,
-# so the session never loops on a broken build. To stay on the web launcher for good:
+# A normal exit (0, SIGINT, SIGTERM) starts it again, and so does a kill by rare-session-client's
+# hang watchdog. A crash puts the web launcher (/usr/bin/rare-launcher) in
+# $XDG_RUNTIME_DIR/rare-launcher-bin, which is gone at the next boot, so the session never loops on
+# a broken build. An exit because gamescope went away is not a crash: nothing is started again, the
+# session ends and sddm starts a new one (rare-launcher-exit). To stay on the web launcher for good:
 #   echo /usr/bin/rare-launcher > ~/.config/rare/launcher-bin
 run=${XDG_RUNTIME_DIR:-/tmp}
 log=${XDG_STATE_HOME:-$HOME/.local/state}/rare/native.log
 mkdir -p "${log%/*}"
 [[ -s $log && $(stat -c %s "$log") -gt 4194304 ]] && mv -f "$log" "$log.prev"
-RUST_BACKTRACE=1 /usr/libexec/rare/native/rare-launcher-native "$@" >>"$log" 2>&1
+RUST_BACKTRACE=1 "${RARE_NATIVE_BIN:-/usr/libexec/rare/native/rare-launcher-native}" "$@" >>"$log" 2>&1
 rc=$?
-case $rc in
-0 | 130 | 143) ;;
-*)
+why=$("${RARE_LAUNCHER_EXIT:-/usr/libexec/rare/rare-launcher-exit}" native "$rc" 2>/dev/null)
+case $why in
+display)
+    echo "[$(date +%T)] native exited $rc: gamescope is gone, the session restarts" >>"$log"
+    exit $rc
+    ;;
+hung)
+    echo "[$(date +%T)] native hung and was killed: native again" >>"$log"
+    ;;
+crash)
     echo "[$(date +%T)] native exited $rc: web launcher until reboot" >>"$log"
     echo /usr/bin/rare-launcher >"$run/rare-launcher-bin"
+    ;;
+*)
+    case $rc in
+    0 | 130 | 143) ;;
+    *)
+        echo "[$(date +%T)] native exited $rc: web launcher until reboot" >>"$log"
+        echo /usr/bin/rare-launcher >"$run/rare-launcher-bin"
+        ;;
+    esac
     ;;
 esac
 touch "$run/rare-launcher-restart"

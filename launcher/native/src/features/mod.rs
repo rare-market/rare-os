@@ -6,6 +6,7 @@
 //! - `config`: reads and merges ~/.config/rare/launcher.json fields.
 //! - `signer`: the wallet's `TxSigner` slot (N2 installs it; features ask for it when they sign).
 
+pub mod alive;
 pub mod android;
 pub mod agent;
 pub mod apps;

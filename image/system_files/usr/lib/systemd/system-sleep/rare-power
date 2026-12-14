@@ -1,0 +1,4 @@
+#!/usr/bin/bash
+# The power record and the backlight across suspend: /usr/libexec/rare/rare-power.
+# $1 pre|post, $2 suspend|hibernate|hybrid-sleep|suspend-then-hibernate.
+exec /usr/libexec/rare/rare-power sleep "$1" "${2:-suspend}"

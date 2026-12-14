@@ -101,8 +101,45 @@ fn save(s: &State) {
 
 /// Look applied right now, to skip redundant xprop calls.
 static LOOK: Mutex<Option<u32>> = Mutex::new(None);
-/// Raw value from before an idle dim, while one is active.
+/// Raw value from before an idle dim, while one is active. Also kept in $XDG_RUNTIME_DIR/rare-idle-dim,
+/// so a launcher that restarts (a crash, the hang watchdog, an update) while the screen is dimmed
+/// puts the level back (`restore_after_restart`) instead of taking the dim level for the user's.
 static IDLE: Mutex<Option<u32>> = Mutex::new(None);
+
+fn held_file() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("rare-idle-dim"))
+}
+
+fn keep_held(raw: Option<u32>) {
+    let Some(f) = held_file() else { return };
+    match raw {
+        Some(r) => {
+            let _ = std::fs::write(f, format!("{r}\n"));
+        }
+        None => {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+fn held_from_file() -> Option<u32> {
+    held_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse().ok())
+}
+
+/// At launcher start: a level an earlier launcher dimmed and never put back comes back now.
+pub fn restore_after_restart() -> Result<(), String> {
+    let Some(raw) = held_from_file() else { return Ok(()) };
+    keep_held(None);
+    if IDLE.lock().unwrap().is_some() {
+        return Ok(());
+    }
+    let (_, cur, _) = crate::system::backlight().ok_or("No adjustable screen")?;
+    // Only up from the dim level: a key that raised it since wins.
+    if cur < raw {
+        write_raw(raw)?;
+    }
+    Ok(())
+}
 
 fn set_look(gain: f64) {
     if std::env::var_os("DISPLAY").is_none() {
@@ -165,6 +202,7 @@ pub fn set(pos: u8) -> Result<(), String> {
     let (frac, gain) = plan(st.pos, st.gamma);
     let raw = (frac * max as f64).round() as u32;
     *IDLE.lock().unwrap() = None;
+    keep_held(None);
     write_raw(raw)?;
     set_look(gain);
     st.last_raw = Some(raw);
@@ -194,11 +232,13 @@ pub fn idle(dim: bool) -> Result<(), String> {
         if target < cur {
             *held = Some(cur);
             drop(held);
+            keep_held(Some(cur));
             write_raw(target)?;
         }
         Ok(())
     } else if let Some(raw) = held.take() {
         drop(held);
+        keep_held(None);
         write_raw(raw)
     } else {
         Ok(())

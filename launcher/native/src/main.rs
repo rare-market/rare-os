@@ -526,6 +526,7 @@ impl ApplicationHandler<UserEv> for Main {
         // Rare over a running game (the device; not fixtures, not a bench build next to the live
         // launcher): rare-overlay raises this window over the game and takes the pad.
         if !start0().fixture && std::env::var("RR_NO_IP").is_err() {
+            rare_native::features::alive::start();
             rare_native::features::ingame::install(window.clone());
             rare_native::data::backend::steam_at_start();
             // Power upkeep and per-game power, wake, idle dim and sleep, gyro, Wi-Fi power save,
@@ -649,7 +650,12 @@ impl ApplicationHandler<UserEv> for Main {
         } else {
             self.stats.flush();
         }
+        // The hang watchdog's heartbeat (features/alive.rs): the loop turns at least every 20 s.
+        rare_native::features::alive::beat();
         let mut wake = self.next_clock;
+        if let Some(at) = rare_native::features::alive::next_wake(Instant::now()) {
+            wake = wake.min(at);
+        }
         if let Some(at) = self.next_wake {
             if at <= now {
                 self.wake();

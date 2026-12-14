@@ -1,0 +1,7 @@
+# amdgpu reset a hung GPU (amdgpu.lockup_timeout, 10-rare-amdgpu.toml): one line in the power and
+# display record (/usr/libexec/rare/rare-power), which Settings > System > Support shows. A reset
+# is one way the panel goes black with the stick rings still lit.
+# drm's wedged event (WEDGED=none|rebind|bus-reset|unknown) after amdgpu recovers or gives up:
+ACTION=="change", SUBSYSTEM=="drm", ENV{WEDGED}=="?*", RUN+="/usr/libexec/rare/rare-power gpu-reset wedged=$env{WEDGED}"
+# The dump amdgpu takes of a hang (rare-power keeps only amdgpu's):
+ACTION=="add", SUBSYSTEM=="devcoredump", RUN+="/usr/libexec/rare/rare-power gpu-reset coredump=%k"

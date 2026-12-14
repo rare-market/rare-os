@@ -181,6 +181,11 @@ pub fn start() {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(2500));
         let t = Instant::now();
+        // A screen an earlier launcher dimmed for idle and never put back (it crashed or was
+        // restarted while dimmed) comes back to its level.
+        if let Err(e) = sys::brightness::restore_after_restart() {
+            log::warn!("idle dim restore: {e}");
+        }
         // The game whose power applies, for whatever already runs (a launcher restart mid-game).
         sys::power::running(crate::data::backend::power_load, &runner().running());
         sys::system::keep(|| sys::power::wanted_now(&crate::data::backend::power_load()));
