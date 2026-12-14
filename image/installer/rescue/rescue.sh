@@ -168,13 +168,19 @@ find_sysroot() {
     SYS_OK=0 SYS_WHY="" ROOTDEV="" ROOTOPT="" BOOTDEV="" ESPDEV=""
     DISK="$(rl_pick_disk /sys/block "$SRC")"
     [[ -n "$DISK" ]] || { SYS_WHY="No internal drive was found."; return; }
-    local p fs pt lab roots=() opts=() crypt=0 o r esps=() boots=()
+    local p fs pt roots=() opts=() crypt=0 o r esps=() boots=()
     while read -r p; do
-        fs="$(lsblk -ndo FSTYPE "$p" 2>/dev/null)"; pt="$(lsblk -ndo PARTTYPE "$p" 2>/dev/null)"; lab="$(lsblk -ndo LABEL "$p" 2>/dev/null)"
+        fs="$(lsblk -ndo FSTYPE "$p" 2>/dev/null)"; pt="$(lsblk -ndo PARTTYPE "$p" 2>/dev/null)"
         [[ "${pt,,}" == "$ESP_TYPE" ]] && { esps+=("$p"); continue; }
         [[ "$fs" == crypto_LUKS ]] && { crypt=1; continue; }
         case "$fs" in xfs|btrfs|ext4) ;; *) continue ;; esac
-        [[ "$lab" == boot && "$fs" != btrfs ]] && boots+=("$p")
+        # A separate boot partition is known by what it holds (ostree's loader entries at its top), not by its
+        # label: anaconda leaves /boot unlabelled (Rare OS's own USB installer, GameOS's and Bazzite's).
+        umount "$PROBE" 2>/dev/null
+        if mount -o ro "$p" "$PROBE" 2>/dev/null; then
+            if rl_boot_reason "$PROBE" >/dev/null; then boots+=("$p"); umount "$PROBE"; continue; fi
+            umount "$PROBE"
+        fi
         for o in "" "subvol=root"; do
             [[ -n "$o" && "$fs" != btrfs ]] && continue
             umount "$PROBE" 2>/dev/null
@@ -191,11 +197,12 @@ find_sysroot() {
     (( ${#roots[@]} == 1 )) || { SYS_WHY="The internal drive holds ${#roots[@]} candidate systems, so Rare Rescue will not guess."; return; }
     # exactly one EFI partition and at most one boot partition, as bootloader-update insists: never pick one of several
     (( ${#esps[@]} == 1 )) && ESPDEV="${esps[0]}"
-    (( ${#boots[@]} <= 1 )) || { SYS_WHY="The internal drive has ${#boots[@]} partitions labelled boot, so Rare Rescue will not guess."; return; }
+    (( ${#boots[@]} <= 1 )) || { SYS_WHY="The internal drive has ${#boots[@]} boot partitions with ostree boot entries, so Rare Rescue will not guess."; return; }
     (( ${#boots[@]} == 1 )) && BOOTDEV="${boots[0]}"
     ROOTDEV="${roots[0]}" ROOTOPT="${opts[0]}"
     mount -o "ro${ROOTOPT:+,$ROOTOPT}" "$ROOTDEV" "$SYSROOT" 2>/dev/null || { SYS_WHY="The system partition would not mount."; return; }
-    # A separate boot partition (GameOS, Rare OS) is mounted over /boot; a stock bootc disk keeps /boot in the root.
+    # A separate boot partition (GameOS, Bazzite's and Rare OS's own installer) is mounted over /boot; a stock bootc
+    # disk keeps /boot in the root.
     if [[ -n "$BOOTDEV" ]]; then
         mount -o ro "$BOOTDEV" "$SYSROOT/boot" 2>/dev/null || { SYS_WHY="The boot partition would not mount."; umount "$SYSROOT"; return; }
     fi
