@@ -286,14 +286,21 @@ block the mass-storage class), so one of the apps above is needed.
 
 ### Install
 
-The stick opens in **Rare Rescue**, a repair menu, first; the erase-and-install is its last repair option
+The stick opens in **Rare Rescue**, a repair menu, first; the erase-and-install is item 7 of it
 ("Erase and install Rare OS"). See [RESCUE.md](RESCUE.md).
 
 1. Power off the handheld. Plug the stick into a USB-C port.
 2. Open the firmware boot menu and pick the USB stick (below).
-3. One screen: it names the internal drive it will erase, with a 20-second countdown. To cancel,
-   hold the power button until the screen goes off; nothing is written before the countdown
-   ends. Otherwise it installs and restarts into Rare OS by itself (about 10 minutes).
+3. The Rare Rescue menu opens first and waits for you; with no input it changes nothing. Move to item 7,
+   **Erase and install Rare OS**, with the D-pad (or stick), press **A**, then **hold A for 3 seconds**
+   (on a USB keyboard: arrow keys, Enter, then hold Enter for 3 seconds; on a plain console keyboard
+   press Enter twice). The installer's own screen then names the internal drive it will erase, with a
+   20-second countdown. To cancel, hold the power button until the screen goes off; nothing is
+   written before the countdown ends. Otherwise it installs and restarts into Rare OS by itself
+   (about 10 minutes).
+
+   Not confirmed on a SuiPlay: whether its pad is recognized in the installer environment. If the menu
+   does not react to the pad, plug in a USB-C keyboard (see [RESCUE.md](RESCUE.md), "Not yet confirmed").
 4. When Rare OS has started, unplug the stick. The installer puts Rare OS first in the firmware's
    boot order, so the restart goes to Rare OS even with the stick still in. If the installer
    screen comes back instead, hold the power button to turn off, unplug the stick, power on.

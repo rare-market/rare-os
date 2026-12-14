@@ -2,8 +2,8 @@
 
 Rare Rescue is a repair mode on the Rare OS USB stick. Use it when a SuiPlay does not start, stops at the
 boot screen, or is stuck on a "Downloading system updates" screen. It works on devices running GameOS
-(Playtron) and on devices running Rare OS. **Nothing is erased unless you pick the last repair option
-yourself.**
+(Playtron) and on devices running Rare OS. **Nothing is erased unless you pick "Erase and install" (item 7)
+yourself and confirm it.**
 
 > Status: written and unit-tested logic, but **not yet run in a virtual machine or on a SuiPlay**. See
 > "Not yet confirmed" below before relying on it.
@@ -27,7 +27,12 @@ yourself.**
 | Confirm a change | **Hold A for 3 seconds** | Hold Enter for 3 seconds |
 
 Every option that writes something first shows exactly what it will change, then asks for the 3-second
-hold. **B** cancels at any point.
+hold (a short press is refused). **B** cancels up to that final hold; once the hold has been made the
+change runs. **B** on the main menu does nothing.
+
+If the stick has no `python3` or no event device is found, the menu falls back to the plain console:
+arrow keys or `k`/`j` to move, Enter to pick, `b` or Esc to go back, and **Enter twice** instead of the
+3-second hold. That is the only mode where the hold is not used.
 
 ## The menu
 
@@ -40,43 +45,78 @@ hold. **B** cancels at any point.
    pre-selected) and makes it the default. Also clears the "start a new version, then fall back" counter,
    so the loader does not switch back to the version you just left. Changes: the next-start choice and the
    loader's start record. Files and games are untouched.
-3. **Cancel a stuck update.** Removes a pending update the device has already booked, cleans partly
-   downloaded system data, clears the start counter, and empties the package-metadata cache. It lists
-   the pending version first and removes it only when you confirm. It only reports (never edits)
-   GameOS's update settings. See "What the GameOS update screen waits on" below.
-4. **Repair the boot loader.** Puts the chosen system's own shim and GRUB back on the EFI partition.
-   GameOS's files are used for GameOS and Rare OS's for Rare OS; the two are never mixed. Changes: the
-   boot loader files on the EFI partition. It does not touch the firmware's boot entries.
+3. **Cancel a stuck update.** Shows a list of every installed system plus "None of them: only clean up
+   partial downloads", and asks which system was the working one. Everything listed above the one you
+   pick (the newer, waiting or failing systems) is removed. The system the journal on the internal drive
+   says ran at the last start is preselected when that journal can be read; otherwise "None of them" is.
+   It also deletes partly downloaded system data (`ostree admin cleanup`, plus leftover
+   `repo/tmp/staging-*`), clears the loader's start counter, and empties `/var/cache/rpm-ostree` if there
+   is one. It only reports (never edits) GameOS's `BASE`, `TAG` and `PROJECT` from
+   `/etc/playtron-os.conf`. See "What the GameOS update screen waits on" below.
+4. **Repair the boot loader.** Pick a system (the one that starts next is preselected); its own shim and
+   GRUB are put back on the EFI partition as `EFI/fedora/shimx64.efi` and `EFI/fedora/grubx64.efi`, and
+   also the fallback `EFI/BOOT/BOOTX64.EFI` when that system's image carries one. GameOS's files are used
+   for GameOS and Rare OS's for Rare OS; the two are never mixed, because all files come from the same
+   system. Every file is first copied next to its target and checked (SHA-256); only if all of them are
+   good are they renamed into place, so a failed copy replaces nothing. It refuses unless the internal
+   drive has exactly one EFI partition (and is off, with the reason, if there is none). It does not touch
+   other files on the partition or the firmware's boot entries. Needs 25% battery or the charger.
 5. **Switch to Rare OS and keep my files.** Installs the Rare OS image the stick carries next to your
-   current system, keeping `/etc` and `/var` (home folder, games, Wi-Fi). The old system stays as the
-   previous version, so options 2 and "restore previous system" in Rare OS bring it back. With Secure
-   Boot on it queues Rare OS's key for the blue key screen at the next start (needs a USB-C keyboard,
-   password `rare`, see [INSTALL.md](INSTALL.md)). Needs about 20 GB free and 30% battery or the
-   charger. Same result as `tools/get-rare-os.sh`, done from the stick without the network.
+   current system with `ostree container image deploy` into the existing system store, keeping `/etc`
+   and `/var` (home folder, games, Wi-Fi). The system that stays is pinned **before** the deploy, so the
+   new Rare OS cannot push it out of the boot list; it remains the previous version (option 2 brings it
+   back). It refuses if Rare OS is already installed (use option 2 then), needs about 20 GB free and 30%
+   battery or the charger, and later updates follow the registry reference named in the installer's
+   kickstart (default `ghcr.io/rare-market/rare-os:stable`), so updates need the network. If the deploy
+   fails, or Secure Boot is on and Rare OS's key cannot be queued, the new deployment is removed again and
+   the pin undone, so the device starts as before. With Secure Boot on it queues Rare OS's key for the
+   blue key screen at the next start (needs a USB-C keyboard, password `rare`, see
+   [INSTALL.md](INSTALL.md)); a key that is already trusted counts as success and no blue screen follows.
 6. **Save a report.** Writes a text file for support: system status, the loader's start record, the last
    boot's log from the internal drive, the drive list, battery and drive health, and every command the
-   rescue ran. It goes to a FAT/exFAT USB drive or SD card if one is present (you choose if there is
-   more than one), else to `/var/lib/rare/rescue-report-<date>.txt` on the internal drive. The screen
-   shows where it went. This is the only thing that ever writes to a USB drive or SD card.
-7. **Erase and install Rare OS.** The existing installer, unchanged: it names the internal drive, then
-   counts down 20 seconds (hold the power button to cancel), then erases the drive and installs.
+   rescue ran. A list asks where it goes: each FAT or exFAT partition on a USB drive or SD card (never
+   the stick itself, never an EFI partition) and, as the last entry, "the internal drive
+   (`/var/lib/rare`)". A USB or SD target is preselected when one is present. The internal drive is
+   refused when no system was recognized there. It then shows what it will write and where, and needs the
+   3-second hold; the file is `rescue-report-YYYYMMDD-HHMMSS.txt`, and the screen shows where it went.
+   Writing the report is the only thing that ever writes to a USB drive or SD card. It does not need a
+   system to be recognized to save to USB.
+7. **Erase and install Rare OS.** First a screen that needs the 3-second hold. Then the existing
+   installer, unchanged: it names the internal drive, counts down 20 seconds (hold the power button to
+   cancel), then erases the drive and installs. Before that, Rare Rescue unmounts everything it mounted;
+   if something is still mounted it refuses, returns to the menu and erases nothing.
 8. **Restart.**
 9. **Turn off.**
 
+Options 8 and 9 follow the seven in the list; they do not change anything.
+
 ### Options that can be unavailable
 
-If the internal drive is empty, locked (LUKS) or is not a recognised ostree system, options 2 to 5 are
-greyed out and say why. They never guess. Option 5 is also unavailable with Secure Boot on when the stick
-cannot queue the key, and each option says if a tool it needs is missing from the stick.
+If the internal drive is empty, encrypted (LUKS), not a recognised ostree system, or holds more than one
+candidate system, options 2 to 5 are off and say why. They never guess. Tool checks are not made by every
+option, so exactly:
+
+- Options 2 to 5 are off, with a reason, if the stick has no `ostree`.
+- Option 2 is also off if `ostree admin set-default` is missing.
+- Option 4 is also off if the internal drive has no single EFI partition.
+- Option 5 is also off if the stick carries no Rare OS image (`container/index.json`), if
+  `ostree container image deploy` is missing, or if Secure Boot is on and `mokutil` is missing.
+
+Other missing tools (`nvme`, `journalctl`, `grub2-editenv`) are not an error: the check or report says the
+information is not available, or the built-in writer for the loader's record is used. The check and the
+report also work when no system is recognized or none can be read. The loader's record (`grubenv`) is
+looked for in `/boot/grub2`, `/boot/efi/EFI/fedora` and on the EFI partition.
 
 ## Safety rules
 
 - The default selection and any timeout never change anything.
-- Every write shows what it changes and needs a deliberate 3-second hold.
+- Every write, including saving a report and the step before the erase screen, shows what it changes and
+  needs a deliberate 3-second hold.
 - The internal drive is chosen by the installer's rules: an NVMe drive first, never USB, SD, eMMC,
   removable media or the stick itself.
 - The stick, other USB drives and SD cards are never touched, except to write the option 6 report.
-- Writes need the charger or enough battery (options 4 and 5).
+- Writes need the charger or enough battery: options 2, 3 and 4 need 25%, option 5 needs 30%. Option 6
+  has no battery gate. A device with no battery passes.
 - Every command the rescue runs is logged and included in the report.
 
 ## What the GameOS "Downloading system updates" screen waits on
@@ -122,5 +162,9 @@ out to be missing, the fix is to feature-detect around it or revisit (b).
 - `image/installer/finish-iso.sh` copies the folder to `/rescue` on the ISO. `image/installer/config.toml`
   `%pre` runs `rescue.sh` before the countdown and continues to the unchanged erase flow only on exit
   code 42 (option 7). Any other exit, crash included, never continues to the erase.
+- The existing unattended installer tests (`image/vm/test.sh usbiso` and `image/vm/first-install.sh
+  install`) now press "Erase and install" on a virtual pad (`vpad.py`: down six times, A, hold A) about
+  once a minute until the installer's countdown has taken over, because the menu otherwise waits for ever.
 - Tests: `image/tests/rescue-lib.sh` and `image/tests/rescue-input.py` (unit tests);
-  `image/vm/test.sh rescue` (VM scenarios driven with `vpad.py`). The VM case has not been run.
+  `image/vm/test.sh rescue` (VM scenarios driven with `vpad.py`). The VM scenarios, and the changes to
+  `usbiso` and `first-install.sh`, have not been run: no QEMU was available where they were written.
