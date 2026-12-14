@@ -50,6 +50,25 @@ if [[ "${SYS_ID}" == "SuiPlay0X1" ]]; then
     unset GAMESCOPE_DISABLE_ASYNC_FLIPS
 fi
 
+# Games see only real GPUs. Mesa's lavapipe (CPU Vulkan, "llvmpipe") is installed next to RADV, so
+# every Vulkan app saw two devices, and games that pick an adapter themselves could take llvmpipe:
+# Red Dead Redemption 2 played audio over a black screen on it. With a hardware Vulkan driver
+# present, the Vulkan loader skips lavapipe's manifests (lvp_icd.*.json) for gamescope, Steam and
+# every game below them. pressure-vessel (Steam Linux Runtime) passes the variable through and
+# keeps the manifests' file names, so the filter holds inside the container too. Not
+# MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE: that trims vkEnumeratePhysicalDevices only, the
+# device groups still list llvmpipe, and Wine's vkEnumeratePhysicalDeviceGroups then fails
+# (VK_ERROR_INITIALIZATION_FAILED) on a device it never saw. Without a GPU driver (a VM, gamescope's
+# headless backend in the VM test, a broken driver) lavapipe stays as the only Vulkan device.
+# VK_LOADER_DRIVERS_DISABLE= in ~/.config/environment.d/*.conf turns it off (sourced after this).
+# vulkan-gpus also resets RDR2's saved adapter index when it points past the one GPU.
+rare_vk_gpus="$(${RARE_VULKAN_GPUS:-/usr/libexec/rare/vulkan-gpus} count 2>/dev/null)"
+if [[ "${rare_vk_gpus:-0}" -gt 0 ]]; then
+    VK_LOADER_DRIVERS_DISABLE="${VK_LOADER_DRIVERS_DISABLE:+${VK_LOADER_DRIVERS_DISABLE},}lvp_icd*"
+    [[ "${rare_vk_gpus}" == 1 ]] && ${RARE_VULKAN_GPUS:-/usr/libexec/rare/vulkan-gpus} rdr2-adapter || true
+fi
+unset rare_vk_gpus
+
 # rare-session-client runs the launcher with RARE_SESSION_CLIENT=1 (it tags its windows with an
 # app id, without which gamescope --steam never shows them; overlay/gamescope.rs; not passed to
 # Steam or games) and starts it again when asked, without ending the session. The launcher picks

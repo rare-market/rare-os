@@ -1,0 +1,101 @@
+#!/usr/bin/bash
+# Which Vulkan devices games get in game mode (sessions.d/rare sources the result).
+#
+#   vulkan-gpus count          the number of GPUs that have a hardware Vulkan driver installed
+#                              (a render node bound to amdgpu, i915, xe, nouveau or nvidia, and that
+#                              driver's ICD in a Vulkan ICD directory); exit 1 when there is none
+#   vulkan-gpus rdr2-adapter   Red Dead Redemption 2 (Steam app 1174180): set adapterIndex back to 0
+#                              in its system.xml where it is higher (see below); call it only when
+#                              the machine has exactly one such GPU
+#
+# Why: Mesa's lavapipe (CPU Vulkan, "llvmpipe") is installed next to RADV, so every Vulkan app sees
+# two devices, the GPU and llvmpipe. Games that pick "the best adapter" themselves can land on
+# llvmpipe: RDR2 then plays its audio over a black screen (adapterIndex 1 in its system.xml). When
+# a real GPU is there, sessions.d/rare hides lavapipe with the Vulkan loader's driver filter
+# (VK_LOADER_DRIVERS_DISABLE). With no GPU (a VM, a broken driver), lavapipe stays: gamescope's
+# headless backend and the VM tests run on it.
+#
+# RDR2 keeps the index it picked in its prefix, and a stale index fails to start the game
+# (ERR_GFX_INIT reports) or keeps the black screen. With lavapipe hidden and one GPU, index 0 is the
+# only device there is, so any other value is stale. Only that one value changes; the first time a
+# file is changed, the original is kept next to it as system.xml.rare-bak.
+#
+# RARE_SYSFS, RARE_VK_ICD_DIRS and RARE_STEAM_ROOT are for tests.
+set -uo pipefail
+
+sysfs="${RARE_SYSFS:-/sys}"
+read -r -a icd_dirs <<<"${RARE_VK_ICD_DIRS:-/etc/vulkan/icd.d /usr/local/share/vulkan/icd.d /usr/share/vulkan/icd.d}"
+
+# The ICD manifests (globs) of the hardware Vulkan driver for a kernel driver. Virtual GPUs
+# (virtio_gpu, vmwgfx, bochs, qxl) and simpledrm are not counted: a VM keeps lavapipe.
+icds_for() {
+    case "$1" in
+        amdgpu) echo "radeon_icd*.json amd_icd*.json" ;;
+        i915 | xe) echo "intel_icd*.json intel_hasvk_icd*.json" ;;
+        nouveau) echo "nouveau_icd*.json" ;;
+        nvidia) echo "nvidia_icd*.json" ;;
+    esac
+}
+
+has_icd() {
+    local g d f
+    for g in $(icds_for "$1"); do
+        for d in "${icd_dirs[@]}"; do
+            for f in "$d"/$g; do
+                [[ -f "$f" ]] && return 0
+            done
+        done
+    done
+    return 1
+}
+
+count() {
+    local n=0 node drv
+    for node in "$sysfs"/class/drm/renderD*; do
+        [[ -e "$node/device/driver" ]] || continue
+        drv="$(basename "$(readlink -f "$node/device/driver")")"
+        has_icd "$drv" && n=$((n + 1))
+    done
+    echo "$n"
+    ((n > 0))
+}
+
+# Steam library folders: Steam's own and every "path" in libraryfolders.vdf.
+libraries() {
+    local root="$1" line
+    echo "$root"
+    [[ -f "$root/steamapps/libraryfolders.vdf" ]] || return 0
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[[:space:]]*\"path\"[[:space:]]+\"(.*)\"[[:space:]]*$ ]] && echo "${BASH_REMATCH[1]}"
+    done <"$root/steamapps/libraryfolders.vdf"
+}
+
+rdr2_adapter() {
+    local root="${RARE_STEAM_ROOT:-$HOME/.local/share/Steam}" lib docs f real
+    local -A seen=()
+    while IFS= read -r lib; do
+        for docs in Documents "My Documents"; do
+            f="$lib/steamapps/compatdata/1174180/pfx/drive_c/users/steamuser/$docs/Rockstar Games/Red Dead Redemption 2/Settings/system.xml"
+            [[ -f "$f" ]] || continue
+            real="$(readlink -f "$f")"
+            [[ -n "${seen[$real]:-}" ]] && continue
+            seen[$real]=1
+            grep -Eq '<adapterIndex value="0*[1-9][0-9]*"' "$real" || continue
+            [[ -e "$real.rare-bak" ]] || cp -p "$real" "$real.rare-bak" || continue
+            # Same directory, same mode; only the adapterIndex value differs.
+            if sed -E 's/(<adapterIndex value=")0*[1-9][0-9]*(")/\10\2/' "$real" >"$real.rare-tmp" &&
+                chmod --reference="$real" "$real.rare-tmp" && mv -f "$real.rare-tmp" "$real"; then
+                echo "rare: RDR2 adapterIndex reset to 0 in $real (original: $real.rare-bak)" >&2
+            else
+                rm -f "$real.rare-tmp"
+            fi
+        done
+    done < <(libraries "$root" | awk '!seen[$0]++')
+    return 0
+}
+
+case "${1:-}" in
+    count) count ;;
+    rdr2-adapter) rdr2_adapter ;;
+    *) echo "usage: vulkan-gpus count|rdr2-adapter" >&2; exit 2 ;;
+esac
